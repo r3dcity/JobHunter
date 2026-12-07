@@ -1,5 +1,7 @@
-import { ExternalLink, FileText, Mail, Search } from "lucide-react";
+import { Database, ExternalLink, FileText, Mail, Search } from "lucide-react";
 import type { ApplicationItem } from "../types/jobhunter";
+import { CyberButton, CyberInput, CyberPanel, HudBadge } from "./ui";
+import type { HudBadgeTone } from "./ui";
 
 interface ApplicationsTableProps {
   applications: ApplicationItem[];
@@ -11,21 +13,21 @@ interface ApplicationsTableProps {
   onSelectApplication: (app: ApplicationItem) => void;
 }
 
-const STATUS_BADGE: Record<string, string> = {
-  Applied: "border-[#00ff88]/60 bg-[#00ff88]/15 text-[#00ff88]",
-  "Applied (Confirmed)": "border-[#00ff88] bg-[#00ff88]/20 text-[#00ff88]",
-  "Dry Run Ready": "border-cyan-400/50 bg-cyan-400/10 text-cyan-300",
-  "Tailoring CV": "border-lime-400/50 bg-lime-400/10 text-lime-300",
-  Applying: "border-[#00ff88]/60 bg-[#00ff88]/15 text-[#00ff88] animate-pulse",
-  "Action Needed - Manual Apply": "border-amber-400/60 bg-amber-400/15 text-amber-300",
-  "Action Required": "border-amber-400/60 bg-amber-400/15 text-amber-300",
-  Interview: "border-emerald-300 bg-emerald-400/20 text-emerald-200",
-  Assessment: "border-teal-400/60 bg-teal-400/15 text-teal-200",
-  Offer: "border-[#00ff88] bg-[#00ff88]/30 text-white",
-  Rejected: "border-rose-500/50 bg-rose-500/10 text-rose-300",
-  Failed: "border-rose-500/50 bg-rose-500/10 text-rose-300",
-  "Skipped - Low Match": "border-slate-600/60 bg-slate-800/40 text-slate-400",
-  "Skipped - Experience Mismatch": "border-orange-500/50 bg-orange-500/10 text-orange-300",
+const STATUS_TONE: Record<string, { tone: HudBadgeTone; pulse?: boolean }> = {
+  Applied: { tone: "green" },
+  "Applied (Confirmed)": { tone: "green" },
+  "Dry Run Ready": { tone: "cyan" },
+  "Tailoring CV": { tone: "yellow" },
+  Applying: { tone: "cyan", pulse: true },
+  "Action Needed - Manual Apply": { tone: "yellow" },
+  "Action Required": { tone: "yellow" },
+  Interview: { tone: "green", pulse: true },
+  Assessment: { tone: "cyan" },
+  Offer: { tone: "green" },
+  Rejected: { tone: "crimson" },
+  Failed: { tone: "crimson" },
+  "Skipped - Low Match": { tone: "neutral" },
+  "Skipped - Experience Mismatch": { tone: "yellow" },
 };
 
 const QUICK_FILTERS = [
@@ -62,122 +64,157 @@ export function ApplicationsTable({
   onSelectApplication,
 }: ApplicationsTableProps) {
   return (
-    <section className="cyber-card rounded-xl p-4 flex flex-col h-[560px]">
-      <div className="flex flex-col gap-3 border-b border-[#00ff88]/20 pb-3 mb-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-xs font-mono uppercase tracking-widest text-[#7cc9a0]">
-            Live Jobs Applied ({applications.length})
-          </h2>
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="h-3.5 w-3.5 text-[#5ba37d] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter company, role, location..."
-            className="w-full rounded-lg border border-[#00ff88]/25 bg-[#020b07] pl-8 pr-3 py-1.5 text-xs font-mono text-[#e6fff2] placeholder:text-[#4c8566] focus:border-[#00ff88] focus:outline-none"
-          />
-        </div>
-      </div>
-
-      <div className="flex flex-wrap gap-1.5 mb-3">
+    <CyberPanel
+      title={`Live Jobs Applied (${applications.length})`}
+      tag="DB-04"
+      icon={<Database className="h-4 w-4" />}
+      headerRight={
+        <CyberInput
+          value={searchQuery}
+          onChange={onSearchChange}
+          placeholder="Filter company, role, location..."
+          aria-label="Filter applications by company, role, location, or platform"
+          icon={<Search className="h-3.5 w-3.5" />}
+          containerClassName="w-full sm:w-64"
+        />
+      }
+      className="h-[580px]"
+      innerClassName="p-4 flex flex-col h-full"
+    >
+      <div
+        className="flex flex-wrap gap-1.5 mb-3"
+        role="group"
+        aria-label="Status quick filters"
+      >
         {QUICK_FILTERS.map((f) => (
-          <button
+          <CyberButton
             key={f}
-            type="button"
+            variant="secondary"
+            size="xs"
+            active={statusFilter === f}
+            aria-pressed={statusFilter === f}
             onClick={() => onStatusFilterChange(f)}
-            className={`rounded px-2.5 py-1 text-[11px] font-mono transition-colors cursor-pointer ${
-              statusFilter === f
-                ? "bg-[#00ff88]/20 text-[#00ff88] border border-[#00ff88]/60"
-                : "bg-[#020b07] text-[#7cc9a0] border border-[#00ff88]/15 hover:border-[#00ff88]/40"
-            }`}
           >
             {f}
-          </button>
+          </CyberButton>
         ))}
       </div>
 
-      <div className="flex-1 overflow-auto">
+      <div className="flex-1 overflow-auto border border-white/8 bg-[#07080d]/70">
         <table className="w-full text-left border-collapse">
-          <thead className="sticky top-0 bg-[#05120c] text-[10px] font-mono uppercase tracking-widest text-[#7cc9a0] border-b border-[#00ff88]/20">
+          <thead className="sticky top-0 z-10 bg-[#0d1017] text-[10px] font-mono uppercase tracking-widest text-[#8b949e] border-b border-[#00f0ff]/20">
             <tr>
-              <th className="py-2.5 px-3">Company / Role</th>
-              <th className="py-2.5 px-3">Status</th>
-              <th className="py-2.5 px-3">Platform</th>
-              <th className="py-2.5 px-3 text-right">Fit</th>
-              <th className="py-2.5 px-3">Updated</th>
-              <th className="py-2.5 px-3 text-right">Links</th>
+              <th scope="col" className="py-2.5 px-3 font-medium">
+                Company / Role
+              </th>
+              <th scope="col" className="py-2.5 px-3 font-medium">
+                Status
+              </th>
+              <th scope="col" className="py-2.5 px-3 font-medium">
+                Platform
+              </th>
+              <th scope="col" className="py-2.5 px-3 text-right font-medium">
+                Fit
+              </th>
+              <th scope="col" className="py-2.5 px-3 font-medium">
+                Updated
+              </th>
+              <th scope="col" className="py-2.5 px-3 text-right font-medium">
+                Links
+              </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[#00ff88]/10 text-xs">
+          <tbody className="divide-y divide-white/6 text-xs">
             {applications.length === 0 ? (
               <tr>
-                <td colSpan={6} className="py-12 text-center font-mono text-[#5ba37d]">
+                <td
+                  colSpan={6}
+                  className="py-12 text-center font-mono text-[#8b949e]"
+                >
+                  <span className="text-[#00f0ff] mr-2">&gt;</span>
                   No applications match the current filter.
                 </td>
               </tr>
             ) : (
               applications.map((app) => {
                 const isFlashing = recentlyUpdatedIds.has(app.application_id);
-                const badgeClass =
-                  STATUS_BADGE[app.status] ??
-                  "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
+                const statusMeta = STATUS_TONE[app.status] ?? { tone: "cyan" };
 
                 return (
                   <tr
                     key={app.application_id}
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Inspect application for ${app.company} — ${app.role_title}`}
                     onClick={() => onSelectApplication(app)}
-                    className={`cursor-pointer transition-colors hover:bg-[#00ff88]/5 ${
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectApplication(app);
+                      }
+                    }}
+                    className={`cursor-pointer transition-mech hover:bg-[#00f0ff]/[0.05] focus-visible:outline-none focus-visible:bg-[#00f0ff]/[0.08] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#00f0ff] ${
                       isFlashing ? "animate-cyber-flash" : ""
                     }`}
                   >
                     <td className="py-2.5 px-3 max-w-[240px]">
-                      <div className="font-semibold text-[#e6fff2] truncate">
+                      <div className="font-semibold text-[#e6edf3] truncate">
                         {app.company}
                       </div>
-                      <div className="text-[#8ad9ae] truncate">{app.role_title}</div>
+                      <div className="text-[#c9d1d9] truncate">
+                        {app.role_title}
+                      </div>
                       {app.location && (
-                        <div className="text-[11px] font-mono text-[#5ba37d] truncate">
+                        <div className="text-[11px] font-mono text-[#8b949e] truncate">
                           {app.location}
                         </div>
                       )}
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
-                      <span
-                        className={`inline-block rounded border px-2 py-0.5 text-[11px] font-mono ${badgeClass}`}
+                      <HudBadge
+                        tone={statusMeta.tone}
+                        dot={Boolean(statusMeta.pulse)}
+                        pulse={Boolean(statusMeta.pulse)}
                       >
                         {app.status}
-                      </span>
+                      </HudBadge>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-[#9be8be] whitespace-nowrap">
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-[#c9d1d9] whitespace-nowrap">
                       {app.platform}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                       {app.fit_score > 0 ? (
-                        <span className="text-[#00ff88] font-semibold">
+                        <span
+                          className={`font-semibold ${
+                            app.fit_score >= 80
+                              ? "text-[#00ff9f]"
+                              : app.fit_score >= 60
+                              ? "text-[#00f0ff]"
+                              : "text-[#fcee0a]"
+                          }`}
+                        >
                           {app.fit_score}%
                         </span>
                       ) : (
-                        <span className="text-[#5ba37d]">—</span>
+                        <span className="text-[#8b949e]">—</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-[#7cc9a0] whitespace-nowrap tabular-nums">
+                    <td className="py-2.5 px-3 font-mono text-[11px] text-[#8b949e] whitespace-nowrap tabular-nums">
                       {formatDateTime(app.applied_at || app.updated_at)}
                     </td>
                     <td
                       className="py-2.5 px-3 text-right whitespace-nowrap"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      <div className="inline-flex items-center gap-2">
+                      <div className="inline-flex items-center gap-1.5">
                         {app.job_url && (
                           <a
                             href={app.job_url}
                             target="_blank"
                             rel="noreferrer"
                             title={`Open Job Posting (${app.source || "linkedin"})`}
-                            className="text-[#7cc9a0] hover:text-[#00ff88]"
+                            aria-label={`Open job posting for ${app.company}`}
+                            className="p-1 text-[#8b949e] hover:text-[#00f0ff] transition-mech focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#00f0ff]"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                           </a>
@@ -188,7 +225,8 @@ export function ApplicationsTable({
                             target="_blank"
                             rel="noreferrer"
                             title="Open Tailored CV"
-                            className="text-[#7cc9a0] hover:text-[#00ff88]"
+                            aria-label={`Open tailored CV for ${app.company}`}
+                            className="p-1 text-[#8b949e] hover:text-[#00f0ff] transition-mech focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#00f0ff]"
                           >
                             <FileText className="h-3.5 w-3.5" />
                           </a>
@@ -199,7 +237,8 @@ export function ApplicationsTable({
                             target="_blank"
                             rel="noreferrer"
                             title="Open Gmail Thread"
-                            className="text-[#7cc9a0] hover:text-[#00ff88]"
+                            aria-label={`Open Gmail thread for ${app.company}`}
+                            className="p-1 text-[#8b949e] hover:text-[#00f0ff] transition-mech focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#00f0ff]"
                           >
                             <Mail className="h-3.5 w-3.5" />
                           </a>
@@ -213,6 +252,6 @@ export function ApplicationsTable({
           </tbody>
         </table>
       </div>
-    </section>
+    </CyberPanel>
   );
 }

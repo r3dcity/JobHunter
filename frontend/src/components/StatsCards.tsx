@@ -1,4 +1,6 @@
 import type { DashboardStats } from "../types/jobhunter";
+import { StatReadout } from "./ui";
+import type { StatAccent } from "./ui";
 
 interface StatsCardsProps {
   stats: DashboardStats;
@@ -6,7 +8,11 @@ interface StatsCardsProps {
   onSelectFilter: (statusFilter: string) => void;
 }
 
-export function StatsCards({ stats, activeFilter, onSelectFilter }: StatsCardsProps) {
+export function StatsCards({
+  stats,
+  activeFilter,
+  onSelectFilter,
+}: StatsCardsProps) {
   const byStatus = stats.by_status || {};
   const appliedCount =
     (byStatus["Applied"] ?? 0) + (byStatus["Applied (Confirmed)"] ?? 0);
@@ -20,36 +26,76 @@ export function StatsCards({ stats, activeFilter, onSelectFilter }: StatsCardsPr
   const dryRunCount = byStatus["Dry Run Ready"] ?? 0;
   const skippedCount = byStatus["Skipped - Low Match"] ?? 0;
 
-  const cards = [
-    { label: "ALL JOBS", value: stats.total, filter: "ALL" },
-    { label: "APPLIED TODAY", value: stats.applied_today, filter: "Applied" },
-    { label: "TOTAL APPLIED", value: appliedCount, filter: "Applied" },
-    { label: "INTERVIEW / OFFER", value: interviewOfferCount, filter: "Interview" },
-    { label: "MANUAL ACTION", value: manualCount, filter: "Action Needed - Manual Apply" },
-    { label: "DRY RUN READY", value: dryRunCount, filter: "Dry Run Ready" },
-    { label: "SKIPPED", value: skippedCount, filter: "Skipped - Low Match" },
+  const cards: Array<{
+    label: string;
+    value: number;
+    filter: string;
+    accent: StatAccent;
+    tag: string;
+  }> = [
+    { label: "ALL JOBS", value: stats.total, filter: "ALL", accent: "cyan", tag: "01" },
+    {
+      label: "APPLIED TODAY",
+      value: stats.applied_today,
+      filter: "Applied",
+      accent: "green",
+      tag: "02",
+    },
+    {
+      label: "TOTAL APPLIED",
+      value: appliedCount,
+      filter: "Applied",
+      accent: "green",
+      tag: "03",
+    },
+    {
+      label: "INTERVIEW / OFFER",
+      value: interviewOfferCount,
+      filter: "Interview",
+      accent: "green",
+      tag: "04",
+    },
+    {
+      label: "MANUAL ACTION",
+      value: manualCount,
+      filter: "Action Needed - Manual Apply",
+      accent: "yellow",
+      tag: "05",
+    },
+    {
+      label: "DRY RUN READY",
+      value: dryRunCount,
+      filter: "Dry Run Ready",
+      accent: "cyan",
+      tag: "06",
+    },
+    {
+      label: "SKIPPED",
+      value: skippedCount,
+      filter: "Skipped - Low Match",
+      accent: "neutral",
+      tag: "07",
+    },
   ];
 
   return (
-    <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+    <section
+      aria-label="Application metric filters"
+      className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7"
+    >
       {cards.map((card) => {
-        const selected = activeFilter === card.filter && card.label !== "APPLIED TODAY";
+        const selected =
+          activeFilter === card.filter && card.label !== "APPLIED TODAY";
         return (
-          <button
+          <StatReadout
             key={card.label}
-            type="button"
+            label={card.label}
+            value={card.value}
+            tag={card.tag}
+            accent={card.accent}
+            active={selected}
             onClick={() => onSelectFilter(card.filter)}
-            className={`cyber-card rounded-lg px-3.5 py-3 text-left transition-all cursor-pointer hover:border-[#00ff88]/50 ${
-              selected ? "border-[#00ff88] bg-[#00ff88]/10" : ""
-            }`}
-          >
-            <div className="text-[10px] font-mono uppercase tracking-widest text-[#7cc9a0]">
-              {card.label}
-            </div>
-            <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#e6fff2]">
-              {card.value}
-            </div>
-          </button>
+          />
         );
       })}
     </section>
