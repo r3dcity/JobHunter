@@ -206,17 +206,24 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
         for profile in search_cfg.profiles:
             if not profile.enabled:
                 continue
-            jobs = await scrape_profile_jobs(page, profile, rate_limiter)
+            jobs = await scrape_profile_jobs(
+                page,
+                profile,
+                rate_limiter,
+                screenshot_dir=settings.data_dir / "screenshots",
+            )
 
             for job in jobs:
                 if not rate_limiter.can_apply(repo.count_applications_today()):
                     return applied_count
 
                 if repo.get_application_by_linkedin_id(job.linkedin_job_id) is not None:
+                    logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
                     continue
 
                 ok, reject_reason = passes_static_filters(job, search_cfg.filters)
                 if not ok:
+                    logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
                     repo.upsert_application(
                         linkedin_job_id=job.linkedin_job_id,
                         company=job.company,
@@ -252,6 +259,14 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
 
                 min_score = max(settings.min_fit_score, search_cfg.filters.min_fit_score)
                 if artifact.fit_score < min_score:
+                    logging.info(
+                        "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                        job.company,
+                        job.role_title,
+                        artifact.fit_score,
+                        min_score,
+                        artifact.fit_reasoning,
+                    )
                     repo.update_application(
                         app_record.application_id,
                         fit_score=artifact.fit_score,
@@ -333,9 +348,10 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
 @app.command("apply-once")
 def apply_once(
     dry_run: bool = typer.Option(True, help="Fill forms without clicking final Submit."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
 ) -> None:
     """Run one LinkedIn + External ATS discovery and application cycle."""
-    _configure_logging()
+    _configure_logging(verbose=verbose)
     settings = Settings()
     count = asyncio.run(_run_apply_cycle(settings, dry_run_override=dry_run))
     console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")

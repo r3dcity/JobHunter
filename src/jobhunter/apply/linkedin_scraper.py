@@ -63,36 +63,94 @@ def passes_static_filters(job: ScrapedJob, filters: SearchFilters) -> tuple[bool
     return True, ""
 
 
+CARD_SELECTOR = (
+    "li[data-occludable-job-id], "
+    "div[data-job-id], "
+    "div.job-card-container, "
+    "li.scaffold-layout__list-item:has(a[href*='/jobs/view/'])"
+)
+
+
+async def _first_text(page: Page, selectors: list[str]) -> str:
+    for sel in selectors:
+        loc = page.locator(sel).first
+        try:
+            if await loc.count() > 0:
+                txt = (await loc.inner_text(timeout=3000)).strip()
+                if txt:
+                    return txt
+        except Exception:
+            continue
+    return ""
+
+
 async def scrape_profile_jobs(
     page: Page,
     profile: SearchProfile,
     rate_limiter: RateLimiter,
+    screenshot_dir: object | None = None,
 ) -> list[ScrapedJob]:
     """Scrape LinkedIn job listings and descriptions for a single search profile."""
     discovered: dict[str, ScrapedJob] = {}
 
     for page_idx in range(profile.max_pages):
         url = build_linkedin_search_url(profile, start=page_idx * 25)
-        logger.info("Scraping LinkedIn search '%s' page %d", profile.name, page_idx + 1)
+        logger.info("Scraping LinkedIn search '%s' page %d (%s)", profile.name, page_idx + 1, url)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+
+        # Wait for LinkedIn's SPA to render job cards
+        try:
+            await page.wait_for_selector(CARD_SELECTOR, timeout=15000)
+        except Exception:
+            pass
         await rate_limiter.human_pause()
 
         if any(m in page.url.lower() for m in ("/checkpoint", "/login", "authwall")):
             rate_limiter.trip(f"LinkedIn redirected to auth/checkpoint: {page.url}")
             break
 
-        cards = page.locator("li[data-occludable-job-id], div.job-card-container")
+        cards = page.locator(CARD_SELECTOR)
         count = await cards.count()
+
+        # Fallback: extract job links directly if card containers changed class names
         if count == 0:
+            cards = page.locator("a[href*='/jobs/view/']")
+            count = await cards.count()
+
+        logger.info("Found %d job card(s) on '%s' page %d", count, profile.name, page_idx + 1)
+        if count == 0:
+            title_txt = await page.title()
+            logger.warning(
+                "0 cards found on '%s' (url=%s, title=%s). "
+                "Check if LinkedIn returned no matching jobs or requires re-login.",
+                profile.name,
+                page.url,
+                title_txt,
+            )
+            if screenshot_dir is not None:
+                try:
+                    safe_name = re.sub(r"[^A-Za-z0-9]+", "_", profile.name).strip("_")[:30]
+                    shot_path = f"{screenshot_dir}/debug_zero_cards_{safe_name}.png"
+                    await page.screenshot(path=shot_path, full_page=False)
+                    logger.warning("Saved debug screenshot to %s", shot_path)
+                except Exception:
+                    pass
             break
 
         for i in range(count):
             card = cards.nth(i)
             try:
-                job_id = await card.get_attribute("data-occludable-job-id") or ""
+                job_id = (
+                    await card.get_attribute("data-occludable-job-id")
+                    or await card.get_attribute("data-job-id")
+                    or ""
+                )
                 if not job_id:
-                    link = card.locator("a[href*='/jobs/view/']").first
-                    href = await link.get_attribute("href") or ""
+                    href = await card.get_attribute("href") or ""
+                    if not href:
+                        link = card.locator("a[href*='/jobs/view/']").first
+                        if await link.count() > 0:
+                            href = await link.get_attribute("href") or ""
                     match = JOB_ID_RE.search(href)
                     job_id = match.group(1) if match else ""
                 if not job_id or job_id in discovered:
@@ -102,30 +160,56 @@ async def scrape_profile_jobs(
                 await card.click()
                 await rate_limiter.human_pause()
 
-                title = (
-                    await page.locator(
-                        "h1.t-24, h1.job-details-jobs-unified-top-card__job-title"
-                    )
-                    .first.inner_text()
-                ).strip()
-                company = (
-                    await page.locator(
-                        "div.job-details-jobs-unified-top-card__company-name, "
-                        "a.job-details-jobs-unified-top-card__company-name"
-                    )
-                    .first.inner_text()
-                ).strip()
-                location = ""
-                loc_el = page.locator(
-                    "div.job-details-jobs-unified-top-card__primary-description-container"
-                ).first
-                if await loc_el.count():
-                    location = (await loc_el.inner_text()).split("·")[0].strip()
+                title = await _first_text(
+                    page,
+                    [
+                        "h1.t-24",
+                        "h1.job-details-jobs-unified-top-card__job-title",
+                        ".job-details-jobs-unified-top-card__job-title h1",
+                        ".job-details-jobs-unified-top-card__job-title",
+                        "main h1",
+                    ],
+                )
+                company = await _first_text(
+                    page,
+                    [
+                        "div.job-details-jobs-unified-top-card__company-name a",
+                        "div.job-details-jobs-unified-top-card__company-name",
+                        "a.job-details-jobs-unified-top-card__company-name",
+                        ".jobs-unified-top-card__company-name",
+                    ],
+                )
+                loc_raw = await _first_text(
+                    page,
+                    [
+                        "div.job-details-jobs-unified-top-card__primary-description-container",
+                        ".job-details-jobs-unified-top-card__tertiary-description-container",
+                    ],
+                )
+                location = loc_raw.split("·")[0].strip() if loc_raw else ""
 
-                desc_el = page.locator("#job-details, div.jobs-description__content").first
-                description = (await desc_el.inner_text()).strip() if await desc_el.count() else ""
+                description = await _first_text(
+                    page,
+                    [
+                        "#job-details",
+                        "div.jobs-description__content",
+                        "article.jobs-description__container",
+                    ],
+                )
 
-                easy_btn = page.locator("button.jobs-apply-button:has-text('Easy Apply')")
+                if not title or not company:
+                    logger.debug(
+                        "Skipping job %s: missing title/company (title=%r, company=%r)",
+                        job_id,
+                        title,
+                        company,
+                    )
+                    continue
+
+                easy_btn = page.locator(
+                    "button.jobs-apply-button:has-text('Easy Apply'), "
+                    "button[aria-label*='Easy Apply']"
+                )
                 is_easy = (await easy_btn.count()) > 0
 
                 discovered[job_id] = ScrapedJob(
@@ -137,8 +221,16 @@ async def scrape_profile_jobs(
                     job_description=description,
                     is_easy_apply=is_easy,
                 )
+                logger.info(
+                    "Discovered job %s: %s — %s (easy_apply=%s)",
+                    job_id,
+                    company,
+                    title,
+                    is_easy,
+                )
             except Exception as exc:
                 logger.debug("Skipping card %d due to extraction error: %s", i, exc)
                 continue
 
+    logger.info("Extracted %d unique job(s) from profile '%s'", len(discovered), profile.name)
     return list(discovered.values())
