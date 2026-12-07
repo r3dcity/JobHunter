@@ -30,7 +30,12 @@ class TailoredCVUploader:
         if self.folder_id:
             metadata["parents"] = [self.folder_id]
 
-        media = MediaFileUpload(str(pdf_path), mimetype="application/pdf", resumable=True)
+        mimetype = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            if pdf_path.suffix.lower() == ".docx"
+            else "application/pdf"
+        )
+        media = MediaFileUpload(str(pdf_path), mimetype=mimetype, resumable=True)
         created = (
             self.drive.files()
             .create(body=metadata, media_body=media, fields="id,webViewLink")

@@ -1,9 +1,11 @@
-"""Tier 2 Gemini-powered Adaptive DOM Form Agent for unknown external ATS portals."""
+"""Tier 2 Gemini-powered Adaptive DOM Form Agent for LinkedIn Easy Apply (Shadow DOM + Classic) & external ATS portals."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -35,8 +37,16 @@ class FormFieldDescriptor(BaseModel):
     name: str = ""
     placeholder: str = ""
     required: bool = False
+    is_autocomplete: bool = False
+    checked: bool = False
     options: list[str] = Field(default_factory=list)
     current_value: str = ""
+
+
+class ButtonDescriptor(BaseModel):
+    button_id: str
+    text: str = ""
+    aria_label: str = ""
 
 
 class FieldAction(BaseModel):
@@ -48,6 +58,7 @@ class FieldAction(BaseModel):
 
 class FormFillPlan(BaseModel):
     actions: list[FieldAction] = Field(default_factory=list)
+    next_button_id: str = ""
     next_button_text: str = ""
     is_final_submit: bool = False
 
@@ -80,66 +91,245 @@ ACCOUNT_WALL_MARKERS = (
 )
 
 CONFIRMATION_MARKERS = (
+    "your application was sent",
+    "application sent",
     "application submitted",
     "application received",
     "thank you for applying",
     "thanks for applying",
     "we have received your application",
     "successfully submitted",
+    "candidatura dvs. a fost trimis",
+    "candidatura a fost trimis",
+    "aplicația a fost trimis",
+    "aplicatia a fost trimis",
+    "vă mulțumim pentru candidatur",
 )
 
-EXTRACT_FIELDS_JS = """
-() => {
-  const results = [];
-  const controls = document.querySelectorAll(
-    'input:not([type="hidden"]), textarea, select, [role="combobox"], [role="radio"]'
-  );
-  let idx = 0;
-  for (const el of controls) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0 && el.type !== 'file') continue;
-    const fid = 'jh_field_' + (idx++);
-    el.setAttribute('data-jh-id', fid);
+EXTRACT_SNAPSHOT_JS = """
+(scopeToModal) => {
+  const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
 
-    let label = el.getAttribute('aria-label') || '';
-    if (!label && el.id) {
-      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lbl) label = lbl.innerText.trim();
+  // Collect roots (piercing open Shadow DOMs such as LinkedIn's interop-shadowdom)
+  const getModalRoot = () => {
+    const shadowHost = document.querySelector('[data-testid="interop-shadowdom"]');
+    if (shadowHost && shadowHost.shadowRoot) {
+      const sDialog = shadowHost.shadowRoot.querySelector('[role="dialog"], [role="alertdialog"]');
+      if (sDialog) {
+        const r = sDialog.getBoundingClientRect();
+        if (r.width >= 100 && r.height >= 100) return sDialog;
+      }
     }
-    if (!label) {
-      const parentLabel = el.closest('label');
-      if (parentLabel) label = parentLabel.innerText.trim();
+    const classicModal =
+      document.querySelector('.artdeco-modal.jobs-easy-apply-modal') ||
+      document.querySelector('[class*="jobs-easy-apply-modal"]') ||
+      document.querySelector('.artdeco-modal[role="dialog"]') ||
+      document.querySelector('[role="dialog"]');
+    return classicModal || null;
+  };
+
+  let rootContainer = null;
+  if (scopeToModal) {
+    rootContainer = getModalRoot();
+    if (!rootContainer) {
+      return { modal_found: false, fields: [], buttons: [], errors: [] };
     }
+  } else {
+    rootContainer = document;
+  }
+
+  const queryAllDeep = (root, selector) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node) return;
+      if (node.querySelectorAll) {
+        out.push(...node.querySelectorAll(selector));
+        const all = node.querySelectorAll('*');
+        for (const el of all) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    return out;
+  };
+
+  const findLabelForControl = (el) => {
+    const rootNode = el.getRootNode && el.getRootNode();
+    const docOrShadow = (rootNode && rootNode.querySelector) ? rootNode : document;
+
+    let optionLabel = el.getAttribute('aria-label') || '';
+    let labelEl = null;
+    if (el.id) {
+      try {
+        labelEl = docOrShadow.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      } catch {}
+    }
+    if (!labelEl) labelEl = el.closest('label');
+    if (labelEl) {
+      optionLabel = clean(labelEl.innerText || labelEl.textContent) || optionLabel;
+    }
+    if (!optionLabel && el.getAttribute('aria-labelledby')) {
+      const ids = el.getAttribute('aria-labelledby').split(/\\s+/);
+      const parts = ids
+        .map((id) => docOrShadow.querySelector ? docOrShadow.querySelector(`#${CSS.escape(id)}`) : null)
+        .filter(Boolean)
+        .map((n) => clean(n.innerText || n.textContent));
+      if (parts.length) optionLabel = parts.join(' ');
+    }
+
+    // Prepend <fieldset><legend> or parent question container text for radios/checkboxes/inputs
+    let groupQuestion = '';
+    const fieldset = el.closest('fieldset');
+    if (fieldset) {
+      const legend = fieldset.querySelector('legend');
+      if (legend) groupQuestion = clean(legend.innerText || legend.textContent);
+    }
+    if (!groupQuestion && !optionLabel) {
+      const wrapper = el.closest('[class*="form-element"], [class*="form-component"], div');
+      const nearbyLbl = wrapper ? wrapper.querySelector('label, [class*="label"]') : null;
+      if (nearbyLbl) optionLabel = clean(nearbyLbl.innerText || nearbyLbl.textContent);
+    }
+
+    let combined = optionLabel;
+    if (groupQuestion && optionLabel && !optionLabel.toLowerCase().includes(groupQuestion.toLowerCase())) {
+      combined = `${groupQuestion} — Option: ${optionLabel}`;
+    } else if (groupQuestion && !optionLabel) {
+      combined = groupQuestion;
+    }
+    return { labelText: combined.slice(0, 240), labelEl };
+  };
+
+  const fields = [];
+  const rawControls = queryAllDeep(
+    rootContainer,
+    'input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select, [role="combobox"]'
+  );
+
+  let fIdx = 0;
+  for (const el of rawControls) {
+    // Exclude global nav / job search bars if not scoped to modal
+    if (!scopeToModal && (el.closest('[class*="global-nav"]') || el.closest('[class*="jobs-search-box"]'))) {
+      continue;
+    }
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const { labelText, labelEl } = findLabelForControl(el);
+    const rect = el.getBoundingClientRect();
+    const labelRect = labelEl ? labelEl.getBoundingClientRect() : { width: 0, height: 0 };
+
+    const isVisible =
+      (rect.width > 0 && rect.height > 0) ||
+      type === 'file' ||
+      ((type === 'radio' || type === 'checkbox') && labelRect.width > 0 && labelRect.height > 0);
+    if (!isVisible) continue;
+
+    const fid = 'jh_field_' + (fIdx++);
+    el.setAttribute('data-jh-id', fid);
+    if (labelEl) labelEl.setAttribute('data-jh-label-id', fid);
+
     const options = el.tagName === 'SELECT'
-      ? Array.from(el.options).map(o => o.text.trim()).filter(Boolean).slice(0, 30)
+      ? Array.from(el.options).map((o) => clean(o.text)).filter(Boolean).slice(0, 40)
       : [];
 
-    results.push({
+    const isAuto = Boolean(
+      el.getAttribute('role') === 'combobox' ||
+      el.getAttribute('aria-autocomplete') ||
+      (el.id || '').toLowerCase().includes('typeahead') ||
+      (el.className || '').toLowerCase().includes('typeahead')
+    );
+
+    fields.push({
       field_id: fid,
       tag: el.tagName.toLowerCase(),
-      input_type: (el.getAttribute('type') || '').toLowerCase(),
-      label: label.slice(0, 200),
+      input_type: type,
+      label: labelText,
       name: (el.getAttribute('name') || '').slice(0, 100),
       placeholder: (el.getAttribute('placeholder') || '').slice(0, 120),
-      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+      required: Boolean(el.required || el.getAttribute('aria-required') === 'true' || labelText.includes('*')),
+      is_autocomplete: isAuto,
+      checked: Boolean(el.checked),
       options,
-      current_value: (el.value || '').slice(0, 120),
+      current_value: (type === 'checkbox' || type === 'radio')
+        ? (el.checked ? 'checked' : 'unchecked')
+        : String(el.value || '').slice(0, 120),
     });
   }
-  return results.slice(0, 60);
+
+  const IGNORE_BTN_RE = /^(dismiss|close|cancel|discard|save|închide|închideți|renunț|anulare|salvați|back|înapoi)$/i;
+  const buttons = [];
+  const rawButtons = queryAllDeep(
+    rootContainer,
+    'button, input[type="submit"], [role="button"]'
+  );
+  let bIdx = 0;
+  for (const btn of rawButtons) {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+    const rect = btn.getBoundingClientRect();
+    if (rect.width < 20 || rect.height < 16) continue;
+    const text = clean(btn.innerText || btn.value || btn.textContent);
+    const aria = clean(btn.getAttribute('aria-label'));
+    if (!text && !aria) continue;
+    if (IGNORE_BTN_RE.test(text) || IGNORE_BTN_RE.test(aria)) continue;
+    if ((btn.className || '').includes('artdeco-modal__dismiss')) continue;
+
+    const bid = 'jh_btn_' + (bIdx++);
+    btn.setAttribute('data-jh-btn-id', bid);
+    buttons.push({
+      button_id: bid,
+      text: text.slice(0, 80),
+      aria_label: aria.slice(0, 120),
+    });
+  }
+
+  const errors = queryAllDeep(
+    rootContainer,
+    '.artdeco-inline-feedback--error, [role="alert"], [class*="error-message"], [class*="field-error"]'
+  )
+    .map((e) => clean(e.innerText || e.textContent))
+    .filter((t) => t.length > 2)
+    .slice(0, 10);
+
+  return {
+    modal_found: true,
+    fields: fields.slice(0, 60),
+    buttons: buttons.slice(0, 25),
+    errors,
+  };
 }
 """
 
-FORM_AGENT_SYSTEM_PROMPT = """You map job application form controls to candidate profile data.
-RULES:
-1. Use the provided CandidateKB and CV summary strictly—never invent personal facts, visa status, or credentials.
-2. For file inputs asking for a resume/CV, set action="upload_cv".
-3. For dropdowns (<select>), choose an exact string from `options` and set action="select".
-4. For checkboxes/radios that should be selected (e.g. consent/terms or Yes/No), set action="click".
-5. If a field already has the right `current_value`, set action="skip".
-6. If a required field asks for sensitive/unknown info not present in CandidateKB (e.g. SSN, government ID, custom password), set action="unanswerable" and explain in `reason`.
-7. Identify the visible button text to advance (`Next`, `Continue`, `Review`) or submit (`Submit Application`) and set `is_final_submit=true` only if that button submits the application.
+READ_ALL_VISIBLE_TEXT_JS = """
+() => {
+  let txt = (document.body?.innerText || '').slice(0, 5000);
+  const shadowHost = document.querySelector('[data-testid="interop-shadowdom"]');
+  if (shadowHost && shadowHost.shadowRoot) {
+    txt += '\\n' + (shadowHost.shadowRoot.textContent || '').slice(0, 5000);
+  }
+  return txt.toLowerCase();
+}
 """
+
+FORM_AGENT_SYSTEM_PROMPT = """You map job application form controls to candidate profile data and pick the button to advance or submit.
+STRICT RULES:
+1. Use the provided CandidateKB and CV summary strictly—never invent personal facts, visa status, or credentials.
+2. For file inputs (`input_type="file"`) asking for a resume/CV, set action="upload_cv". (Do NOT upload a CV to a Cover Letter file input unless required; skip optional cover letter file uploads.)
+3. For numeric questions (e.g. `input_type="number"` or "How many years of experience..." / "Câți ani de experiență..."), set `value` to ONLY digits (e.g. `"4"` or `"0"`), NEVER words like `"4 years"`.
+4. For `<select>` dropdowns, pick an EXACT string from `options` and set action="select" (ignore placeholder options like "Select an option" / "Selectați o opțiune").
+5. For radio buttons or required consent checkboxes that should be selected, set action="click". Do NOT check optional "Follow company" / marketing checkboxes.
+6. If a field already has a valid `current_value` (or `checked` for an already-selected radio/checkbox), set action="skip".
+7. If `validation_errors` are present, fix the fields causing those errors!
+8. If a required field asks for sensitive/unknown info not in CandidateKB (e.g. SSN, national ID number, account password), set action="unanswerable" and explain in `reason`.
+9. From `buttons`, choose `next_button_id` (and copy its text to `next_button_text`) to advance (`Next`, `Continue`, `Review`, `Înainte`, `Continuare`, `Verificare`) or submit (`Submit application`, `Submit`, `Trimiteți candidatura`, `Trimite aplicația`). Set `is_final_submit=true` ONLY when that button submits the final application.
+"""
+
+SUBMIT_BTN_RE = re.compile(
+    r"(submit\s+application|submit|send\s+application|apply\s+now|trimite[tț]i\s+candidatura|trimite\s+candidatura|trimite[tț]i\s+aplica[tț]ia|trimite)",
+    re.I,
+)
+NEXT_BTN_RE = re.compile(
+    r"(review|next|continue|save\s+and\s+continue|verificare|revizuire|[îi]nainte|continuare|continu[aă])",
+    re.I,
+)
 
 
 async def detect_human_blocker(page: Page) -> str:
@@ -148,7 +338,7 @@ async def detect_human_blocker(page: Page) -> str:
         if await page.locator(sel).count() > 0:
             return f"Anti-bot / CAPTCHA gate detected ({sel}). Human action required."
 
-    body_text = (await page.locator("body").inner_text()).lower()[:4000]
+    body_text: str = await page.evaluate(READ_ALL_VISIBLE_TEXT_JS)
     url_l = page.url.lower()
     for marker in ACCOUNT_WALL_MARKERS:
         if marker in body_text or marker in url_l:
@@ -157,12 +347,12 @@ async def detect_human_blocker(page: Page) -> str:
 
 
 async def is_submission_confirmed(page: Page) -> bool:
-    body_text = (await page.locator("body").inner_text()).lower()[:4000]
+    body_text: str = await page.evaluate(READ_ALL_VISIBLE_TEXT_JS)
     return any(marker in body_text for marker in CONFIRMATION_MARKERS)
 
 
 class AdaptiveDOMFormAgent:
-    """Tier 2 adaptive agent that inspects arbitrary ATS forms and fills them via Gemini."""
+    """Tier 2 adaptive agent supporting LinkedIn Easy Apply (Shadow DOM & Classic) and external ATS forms."""
 
     def __init__(
         self,
@@ -171,7 +361,7 @@ class AdaptiveDOMFormAgent:
         candidate_kb: CandidateKB,
         rate_limiter: RateLimiter,
         screenshot_dir: Path,
-        max_steps: int = 8,
+        max_steps: int = 10,
     ) -> None:
         self.llm = llm
         self.candidate_kb = candidate_kb
@@ -191,6 +381,7 @@ class AdaptiveDOMFormAgent:
         platform_name: str = "Custom ATS",
     ) -> ApplyOutcome:
         drafted_answers: dict[str, str] = {}
+        scope_to_modal = platform_name == "LinkedIn Easy Apply"
 
         for step in range(1, self.max_steps + 1):
             blocker = await detect_human_blocker(page)
@@ -211,14 +402,26 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            raw_fields: list[dict[str, Any]] = await page.evaluate(EXTRACT_FIELDS_JS)
-            fields = [FormFieldDescriptor.model_validate(f) for f in raw_fields]
-            if not fields:
+            snapshot: dict[str, Any] = await page.evaluate(EXTRACT_SNAPSHOT_JS, scope_to_modal)
+            if scope_to_modal and not snapshot.get("modal_found"):
                 return ApplyOutcome(
                     success=False,
                     dry_run=dry_run,
                     platform=platform_name,
-                    blocker_reason="No interactive form fields detected on external page.",
+                    blocker_reason="Easy Apply modal did not open or closed unexpectedly.",
+                    drafted_answers=drafted_answers,
+                )
+
+            fields = [FormFieldDescriptor.model_validate(f) for f in snapshot.get("fields", [])]
+            buttons = [ButtonDescriptor.model_validate(b) for b in snapshot.get("buttons", [])]
+            errors: list[str] = snapshot.get("errors", [])
+
+            if not fields and not buttons:
+                return ApplyOutcome(
+                    success=False,
+                    dry_run=dry_run,
+                    platform=platform_name,
+                    blocker_reason="No interactive form fields or action buttons detected.",
                     drafted_answers=drafted_answers,
                 )
 
@@ -226,6 +429,8 @@ class AdaptiveDOMFormAgent:
                 company=company,
                 role_title=role_title,
                 fields=fields,
+                buttons=buttons,
+                validation_errors=errors,
                 cv_summary_text=cv_summary_text,
             )
 
@@ -249,14 +454,17 @@ class AdaptiveDOMFormAgent:
                 try:
                     if act.action == "upload_cv":
                         await locator.set_input_files(str(cv_pdf_path))
+                        drafted_answers[label] = cv_pdf_path.name
                     elif act.action == "fill":
                         await locator.fill(act.value)
                         drafted_answers[label] = act.value
+                        if fdesc and fdesc.is_autocomplete:
+                            await self._select_autocomplete_option(page)
                     elif act.action == "select":
-                        await locator.select_option(label=act.value)
+                        await self._select_dropdown_option(locator, act.value, fdesc)
                         drafted_answers[label] = act.value
                     elif act.action == "click":
-                        await locator.click()
+                        await self._click_control_or_label(page, locator, act.field_id)
                         drafted_answers[label] = act.value or "selected"
                 except Exception as exc:
                     logger.debug("Field %s (%s) action failed: %s", act.field_id, label, exc)
@@ -270,9 +478,13 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            if plan.is_final_submit and dry_run:
-                shot = self.screenshot_dir / f"dry_run_{company[:20]}_{step}.png"
-                await page.screenshot(path=str(shot), full_page=True)
+            btn_locator, is_final = await self._resolve_next_button(page, plan, buttons)
+
+            if is_final and dry_run:
+                safe_comp = re.sub(r"[^A-Za-z0-9]+", "_", company).strip("_")[:20] or "company"
+                shot = self.screenshot_dir / f"dry_run_{safe_comp}_step{step}.png"
+                await page.screenshot(path=str(shot), full_page=False)
+                logger.info("Dry-run reached final submit for %s — saved screenshot %s", company, shot)
                 return ApplyOutcome(
                     success=True,
                     dry_run=True,
@@ -281,38 +493,29 @@ class AdaptiveDOMFormAgent:
                     screenshot_path=str(shot),
                 )
 
-            if not plan.next_button_text:
+            if btn_locator is None:
                 return ApplyOutcome(
                     success=False,
                     dry_run=dry_run,
                     platform=platform_name,
-                    blocker_reason=f"Could not identify Next/Submit button on step {step}.",
+                    blocker_reason=f"Could not locate Next/Submit button on step {step}.",
                     drafted_answers=drafted_answers,
                 )
 
-            btn = page.get_by_role("button", name=plan.next_button_text, exact=False).first
-            if await btn.count() == 0:
-                btn = page.locator(f"input[type='submit'], button:has-text('{plan.next_button_text}')").first
-            if await btn.count() == 0:
-                return ApplyOutcome(
-                    success=False,
-                    dry_run=dry_run,
-                    platform=platform_name,
-                    blocker_reason=f"Button '{plan.next_button_text}' not clickable on step {step}.",
-                    drafted_answers=drafted_answers,
-                )
-
-            await btn.click()
+            await btn_locator.scroll_into_view_if_needed()
+            await btn_locator.click()
             await self.rate_limiter.human_pause()
 
-            if plan.is_final_submit:
-                if await is_submission_confirmed(page):
-                    return ApplyOutcome(
-                        success=True,
-                        dry_run=False,
-                        platform=platform_name,
-                        drafted_answers=drafted_answers,
-                    )
+            if is_final:
+                for _ in range(10):
+                    if await is_submission_confirmed(page):
+                        return ApplyOutcome(
+                            success=True,
+                            dry_run=False,
+                            platform=platform_name,
+                            drafted_answers=drafted_answers,
+                        )
+                    await asyncio.sleep(0.6)
 
         return ApplyOutcome(
             success=False,
@@ -322,24 +525,133 @@ class AdaptiveDOMFormAgent:
             drafted_answers=drafted_answers,
         )
 
+    async def _select_autocomplete_option(self, page: Page) -> None:
+        await asyncio.sleep(0.5)
+        option = page.locator(
+            "[role='listbox'] [role='option'], "
+            ".basic-typeahead__selectable, "
+            ".search-typeahead-v2__hit"
+        ).first
+        try:
+            if await option.count() > 0 and await option.is_visible():
+                await option.click()
+                await asyncio.sleep(0.25)
+        except Exception:
+            pass
+
+    async def _select_dropdown_option(
+        self,
+        locator: Any,
+        desired: str,
+        fdesc: FormFieldDescriptor | None,
+    ) -> None:
+        try:
+            await locator.select_option(label=desired, timeout=2000)
+            return
+        except Exception:
+            pass
+        if fdesc and fdesc.options:
+            desired_l = desired.lower().strip()
+            for opt in fdesc.options:
+                if desired_l in opt.lower() or opt.lower() in desired_l:
+                    await locator.select_option(label=opt, timeout=2000)
+                    return
+
+    async def _click_control_or_label(self, page: Page, locator: Any, field_id: str) -> None:
+        label_loc = page.locator(f"[data-jh-label-id='{field_id}']").first
+        if await label_loc.count() > 0:
+            try:
+                if await label_loc.is_visible():
+                    await label_loc.click()
+                    return
+            except Exception:
+                pass
+        await locator.click(force=True)
+
+    async def _resolve_next_button(
+        self,
+        page: Page,
+        plan: FormFillPlan,
+        buttons: list[ButtonDescriptor],
+    ) -> tuple[Any | None, bool]:
+        is_final = plan.is_final_submit
+
+        # 1. Match by explicit button_id selected by Gemini
+        if plan.next_button_id:
+            by_id = page.locator(f"[data-jh-btn-id='{plan.next_button_id}']").first
+            if await by_id.count() > 0:
+                matched_meta = next((b for b in buttons if b.button_id == plan.next_button_id), None)
+                if matched_meta:
+                    combined = f"{matched_meta.text} {matched_meta.aria_label}"
+                    if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(matched_meta.text):
+                        is_final = True
+                return by_id, is_final
+
+        # 2. Match from extracted buttons via multilingual Submit / Next regexes
+        for b in buttons:
+            combined = f"{b.text} {b.aria_label}"
+            if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
+                loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
+                if await loc.count() > 0:
+                    return loc, True
+        for b in buttons:
+            combined = f"{b.text} {b.aria_label}"
+            if NEXT_BTN_RE.search(combined):
+                loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
+                if await loc.count() > 0:
+                    return loc, False
+
+        # 3. Fallback by text
+        if plan.next_button_text:
+            by_role = page.get_by_role("button", name=plan.next_button_text, exact=False).first
+            if await by_role.count() > 0:
+                return by_role, is_final
+
+        return None, is_final
+
     def _build_fill_plan(
         self,
         *,
         company: str,
         role_title: str,
         fields: list[FormFieldDescriptor],
+        buttons: list[ButtonDescriptor],
+        validation_errors: list[str],
         cv_summary_text: str,
     ) -> FormFillPlan:
+        # Fast-path: 0 editable fields on a Review/Submit confirmation step
+        if not fields and buttons:
+            for b in buttons:
+                combined = f"{b.text} {b.aria_label}"
+                if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
+                    return FormFillPlan(
+                        actions=[],
+                        next_button_id=b.button_id,
+                        next_button_text=b.text or b.aria_label,
+                        is_final_submit=True,
+                    )
+            for b in buttons:
+                combined = f"{b.text} {b.aria_label}"
+                if NEXT_BTN_RE.search(combined):
+                    return FormFillPlan(
+                        actions=[],
+                        next_button_id=b.button_id,
+                        next_button_text=b.text or b.aria_label,
+                        is_final_submit=False,
+                    )
+
         payload = {
             "company": company,
             "role_title": role_title,
             "candidate_kb": self.candidate_kb.model_dump(),
             "cv_excerpt": cv_summary_text[:3000],
+            "validation_errors": validation_errors,
             "fields": [f.model_dump() for f in fields],
+            "buttons": [b.model_dump() for b in buttons],
         }
         plan = self.llm.generate_json(
             system_instruction=FORM_AGENT_SYSTEM_PROMPT,
-            prompt="Generate a FormFillPlan JSON for these fields:\n" + json.dumps(payload, indent=2),
+            prompt="Generate a FormFillPlan JSON for this step:\n" + json.dumps(payload, indent=2),
             response_schema=FormFillPlan,
         )
         assert isinstance(plan, FormFillPlan)

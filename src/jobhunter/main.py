@@ -15,7 +15,7 @@ from rich.logging import RichHandler
 from jobhunter.apply.adaptive_agent import AdaptiveDOMFormAgent
 from jobhunter.apply.ats_router import ExternalATSRouter
 from jobhunter.apply.easy_apply import apply_to_linkedin_job
-from jobhunter.apply.linkedin_scraper import passes_static_filters, scrape_profile_jobs
+from jobhunter.apply.linkedin_scraper import iter_profile_jobs, passes_static_filters
 from jobhunter.apply.rate_limiter import RateLimiter
 from jobhunter.apply.session import BrowserSessionManager
 from jobhunter.config import Settings, load_candidate_kb, load_search_config
@@ -198,22 +198,27 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
 
     applied_count = 0
     async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
-        page = await mgr.new_page()
-        if not await mgr.verify_linkedin_logged_in(page):
+        search_page = await mgr.new_page()
+        if not await mgr.verify_linkedin_logged_in(search_page):
             console.print("[red]LinkedIn not logged in. Run `jobhunter login-linkedin` first.[/red]")
             return 0
+
+        apply_page = await mgr.new_page()
 
         for profile in search_cfg.profiles:
             if not profile.enabled:
                 continue
-            jobs = await scrape_profile_jobs(
-                page,
+            if not rate_limiter.can_apply(repo.count_applications_today()):
+                return applied_count
+
+            known_ids = {a.linkedin_job_id for a in repo.list_applications()}
+            async for job in iter_profile_jobs(
+                search_page,
                 profile,
                 rate_limiter,
                 screenshot_dir=settings.data_dir / "screenshots",
-            )
-
-            for job in jobs:
+                skip_job_ids=known_ids,
+            ):
                 if not rate_limiter.can_apply(repo.count_applications_today()):
                     return applied_count
 
@@ -221,124 +226,164 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                     logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
                     continue
 
-                ok, reject_reason = passes_static_filters(job, search_cfg.filters)
-                if not ok:
-                    logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
-                    repo.upsert_application(
+                try:
+                    ok, reject_reason = passes_static_filters(job, search_cfg.filters)
+                    if not ok:
+                        logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
+                        repo.upsert_application(
+                            linkedin_job_id=job.linkedin_job_id,
+                            company=job.company,
+                            role_title=job.role_title,
+                            location=job.location,
+                            job_url=job.job_url,
+                            job_description=job.job_description,
+                            status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                            fit_reasoning=reject_reason,
+                        )
+                        continue
+
+                    app_record = repo.upsert_application(
                         linkedin_job_id=job.linkedin_job_id,
                         company=job.company,
                         role_title=job.role_title,
                         location=job.location,
+                        platform="LinkedIn Easy Apply" if job.is_easy_apply else "External ATS",
                         job_url=job.job_url,
                         job_description=job.job_description,
-                        status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                        fit_reasoning=reject_reason,
+                        status=ApplicationStatus.TAILORING_CV,
                     )
-                    continue
 
-                app_record = repo.upsert_application(
-                    linkedin_job_id=job.linkedin_job_id,
-                    company=job.company,
-                    role_title=job.role_title,
-                    location=job.location,
-                    platform="LinkedIn Easy Apply" if job.is_easy_apply else "External ATS",
-                    job_url=job.job_url,
-                    job_description=job.job_description,
-                    status=ApplicationStatus.TAILORING_CV,
-                )
-
-                artifact = tailor_svc.tailor_for_job(
-                    master_docx_path=master_cv.local_path,
-                    job_id=job.linkedin_job_id,
-                    company=job.company,
-                    role_title=job.role_title,
-                    job_description=job.job_description,
-                    render_pdf=True,
-                    parsed_cv=parsed_cv,
-                )
-
-                min_score = max(settings.min_fit_score, search_cfg.filters.min_fit_score)
-                if artifact.fit_score < min_score:
                     logging.info(
-                        "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                        "Scoring & tailoring CV for %s — %s (%s)...",
+                        job.company,
+                        job.role_title,
+                        job.linkedin_job_id,
+                    )
+                    artifact = tailor_svc.tailor_for_job(
+                        master_docx_path=master_cv.local_path,
+                        job_id=job.linkedin_job_id,
+                        company=job.company,
+                        role_title=job.role_title,
+                        job_description=job.job_description,
+                        render_pdf=True,
+                        parsed_cv=parsed_cv,
+                    )
+
+                    min_score = max(settings.min_fit_score, search_cfg.filters.min_fit_score)
+                    if artifact.fit_score < min_score:
+                        logging.info(
+                            "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                            job.company,
+                            job.role_title,
+                            artifact.fit_score,
+                            min_score,
+                            artifact.fit_reasoning,
+                        )
+                        repo.update_application(
+                            app_record.application_id,
+                            fit_score=artifact.fit_score,
+                            fit_reasoning=artifact.fit_reasoning,
+                            status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                        )
+                        continue
+
+                    assert artifact.pdf_path is not None
+                    uploaded = uploader.upload_pdf(artifact.pdf_path)
+                    repo.record_tailored_cv(
+                        application_db_id=app_record.id,
+                        master_cv_checksum=master_cv.checksum,
+                        docx_path=str(artifact.docx_path),
+                        pdf_path=str(artifact.pdf_path),
+                        drive_file_id=uploaded.file_id,
+                        drive_url=uploaded.web_view_link,
+                        page_count=artifact.page_count,
+                        keywords_added=", ".join(artifact.keywords_emphasized),
+                    )
+
+                    logging.info(
+                        "Applying to %s — %s (fit_score=%d, dry_run=%s)...",
                         job.company,
                         job.role_title,
                         artifact.fit_score,
-                        min_score,
-                        artifact.fit_reasoning,
+                        dry_run,
                     )
-                    repo.update_application(
-                        app_record.application_id,
-                        fit_score=artifact.fit_score,
-                        fit_reasoning=artifact.fit_reasoning,
-                        status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                    outcome, ext_url = await apply_to_linkedin_job(
+                        page=apply_page,
+                        job_url=job.job_url,
+                        company=job.company,
+                        role_title=job.role_title,
+                        cv_pdf_path=artifact.pdf_path,
+                        cv_summary_text=parsed_cv.full_text,
+                        adaptive_agent=adaptive_agent,
+                        ats_router=ats_router,
+                        rate_limiter=rate_limiter,
+                        dry_run=dry_run,
+                    )
+
+                    if outcome.success:
+                        new_status = (
+                            ApplicationStatus.DRY_RUN_READY
+                            if outcome.dry_run
+                            else ApplicationStatus.APPLIED
+                        )
+                        updated = repo.update_application(
+                            app_record.application_id,
+                            platform=outcome.platform,
+                            external_url=ext_url,
+                            fit_score=artifact.fit_score,
+                            fit_reasoning=artifact.fit_reasoning,
+                            tailored_cv_local_path=str(artifact.pdf_path),
+                            tailored_cv_drive_url=uploaded.web_view_link,
+                            status=new_status,
+                            applied_at=datetime.now(timezone.utc),
+                            notes=(
+                                ("Dry-run verified: " + outcome.screenshot_path)
+                                if outcome.dry_run
+                                else ""
+                            ),
+                        )
+                        tracker.sync_application(updated)
+                        applied_count += 1
+                        logging.info(
+                            "Completed %s — %s -> status=%s",
+                            job.company,
+                            job.role_title,
+                            new_status.value,
+                        )
+                    else:
+                        logging.warning(
+                            "Manual action needed for %s — %s: %s",
+                            job.company,
+                            job.role_title,
+                            outcome.blocker_reason,
+                        )
+                        updated = repo.update_application(
+                            app_record.application_id,
+                            platform=outcome.platform,
+                            external_url=ext_url,
+                            fit_score=artifact.fit_score,
+                            fit_reasoning=artifact.fit_reasoning,
+                            tailored_cv_local_path=str(artifact.pdf_path),
+                            tailored_cv_drive_url=uploaded.web_view_link,
+                            status=ApplicationStatus.ACTION_NEEDED_MANUAL,
+                            notes=outcome.blocker_reason,
+                        )
+                        tracker.sync_application(updated)
+                        if settings.alert_email_to:
+                            alerter.send_manual_apply_packet(
+                                app=updated,
+                                reason=outcome.blocker_reason,
+                                drafted_answers=outcome.drafted_answers,
+                            )
+                except Exception as exc:
+                    logging.exception(
+                        "Error processing job %s (%s — %s): %s",
+                        job.linkedin_job_id,
+                        job.company,
+                        job.role_title,
+                        exc,
                     )
                     continue
-
-                assert artifact.pdf_path is not None
-                uploaded = uploader.upload_pdf(artifact.pdf_path)
-                repo.record_tailored_cv(
-                    application_db_id=app_record.id,
-                    master_cv_checksum=master_cv.checksum,
-                    docx_path=str(artifact.docx_path),
-                    pdf_path=str(artifact.pdf_path),
-                    drive_file_id=uploaded.file_id,
-                    drive_url=uploaded.web_view_link,
-                    page_count=artifact.page_count,
-                    keywords_added=", ".join(artifact.keywords_emphasized),
-                )
-
-                outcome, ext_url = await apply_to_linkedin_job(
-                    page=page,
-                    job_url=job.job_url,
-                    company=job.company,
-                    role_title=job.role_title,
-                    cv_pdf_path=artifact.pdf_path,
-                    cv_summary_text=parsed_cv.full_text,
-                    adaptive_agent=adaptive_agent,
-                    ats_router=ats_router,
-                    rate_limiter=rate_limiter,
-                    dry_run=dry_run,
-                )
-
-                if outcome.success:
-                    new_status = (
-                        ApplicationStatus.DRY_RUN_READY if outcome.dry_run else ApplicationStatus.APPLIED
-                    )
-                    updated = repo.update_application(
-                        app_record.application_id,
-                        platform=outcome.platform,
-                        external_url=ext_url,
-                        fit_score=artifact.fit_score,
-                        fit_reasoning=artifact.fit_reasoning,
-                        tailored_cv_local_path=str(artifact.pdf_path),
-                        tailored_cv_drive_url=uploaded.web_view_link,
-                        status=new_status,
-                        applied_at=datetime.now(timezone.utc),
-                        notes=("Dry-run verified: " + outcome.screenshot_path) if outcome.dry_run else "",
-                    )
-                    tracker.sync_application(updated)
-                    applied_count += 1
-                else:
-                    # Tier 3 Fallback 1: mark sheet + email 1-Click Manual Apply Packet
-                    updated = repo.update_application(
-                        app_record.application_id,
-                        platform=outcome.platform,
-                        external_url=ext_url,
-                        fit_score=artifact.fit_score,
-                        fit_reasoning=artifact.fit_reasoning,
-                        tailored_cv_local_path=str(artifact.pdf_path),
-                        tailored_cv_drive_url=uploaded.web_view_link,
-                        status=ApplicationStatus.ACTION_NEEDED_MANUAL,
-                        notes=outcome.blocker_reason,
-                    )
-                    tracker.sync_application(updated)
-                    if settings.alert_email_to:
-                        alerter.send_manual_apply_packet(
-                            app=updated,
-                            reason=outcome.blocker_reason,
-                            drafted_answers=outcome.drafted_answers,
-                        )
 
                 await rate_limiter.between_applications_pause()
 
@@ -347,13 +392,19 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
 
 @app.command("apply-once")
 def apply_once(
-    dry_run: bool = typer.Option(True, help="Fill forms without clicking final Submit."),
+    dry_run: bool | None = typer.Option(
+        None,
+        "--dry-run/--live",
+        help="Override DRY_RUN from .env (defaults to DRY_RUN in .env).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
 ) -> None:
     """Run one LinkedIn + External ATS discovery and application cycle."""
     _configure_logging(verbose=verbose)
     settings = Settings()
-    count = asyncio.run(_run_apply_cycle(settings, dry_run_override=dry_run))
+    effective_dry_run = settings.dry_run if dry_run is None else dry_run
+    console.print(f"[cyan]Starting apply cycle (dry_run={effective_dry_run})...[/cyan]")
+    count = asyncio.run(_run_apply_cycle(settings, dry_run_override=effective_dry_run))
     console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
 
 

@@ -136,16 +136,25 @@ class CVTailorService:
         warnings = list(verification.warnings)
 
         if render_pdf:
-            pdf_path = convert_docx_to_pdf(out_docx, self.output_dir)
-            within_limit, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
-            if not within_limit:
-                warnings.append(
-                    f"Tailored PDF exceeded {self.max_pages} pages ({page_count}); "
-                    "falling back to unmodified Master CV."
-                )
-                apply_edits_to_docx(master_docx_path, out_docx, {})
+            try:
                 pdf_path = convert_docx_to_pdf(out_docx, self.output_dir)
-                _, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
+                within_limit, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
+                if not within_limit:
+                    warnings.append(
+                        f"Tailored PDF exceeded {self.max_pages} pages ({page_count}); "
+                        "falling back to unmodified Master CV."
+                    )
+                    apply_edits_to_docx(master_docx_path, out_docx, {})
+                    pdf_path = convert_docx_to_pdf(out_docx, self.output_dir)
+                    _, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
+            except RuntimeError as exc:
+                logger.warning(
+                    "%s Falling back to attaching tailored .docx directly (%s).",
+                    exc,
+                    out_docx.name,
+                )
+                warnings.append(str(exc))
+                pdf_path = out_docx
 
         return TailoredCVArtifact(
             docx_path=out_docx,

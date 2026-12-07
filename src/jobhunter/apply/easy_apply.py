@@ -1,9 +1,12 @@
-"""LinkedIn Easy Apply modal handler and external-tab handoff."""
+"""LinkedIn Easy Apply (SDUI Shadow DOM + Classic + Multilingual) and External ATS tab handoff."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin
 
 from playwright.async_api import Page
 
@@ -12,6 +15,134 @@ from jobhunter.apply.ats_router import ExternalATSRouter
 from jobhunter.apply.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
+
+FIND_APPLY_CONTROL_JS = """
+() => {
+  const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
+  const EASY_RE = /(easy apply|aplicare simpl[aă]|candidatur[aă] simpl[aă]|linkedin apply|einfach bewerben|candidature simplifi)/i;
+  const EXT_RE = /^(apply|apply now|apply on company website|aplica[tț]i|aplic[aă]|aplic[aă] acum|aplica[tț]i pe site-ul companiei)$/i;
+  const ALREADY_RE = /(application submitted|applied\\s+\\d|candidatur[aă]\\s+trimis[aă]|a[tț]i\\s+aplicat)/i;
+
+  // Check inline "already applied" banner
+  const feedback = document.querySelector('.artdeco-inline-feedback__message');
+  if (feedback && ALREADY_RE.test(clean(feedback.textContent))) {
+    return { kind: 'already_applied', href: '' };
+  }
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const isFilterPill = (el) =>
+    el.getAttribute('role') === 'radio' ||
+    (el.className || '').includes('artdeco-pill') ||
+    Boolean(el.closest('[role="radiogroup"], [class*="search-reusables__filter"]'));
+
+  // 1. Direct SDUI Easy Apply link (`openSDUIApplyFlow=true`)
+  const sduiEasy = Array.from(
+    document.querySelectorAll('a[href*="openSDUIApplyFlow=true"], [aria-label^="LinkedIn Apply" i]')
+  ).find((el) => isVisible(el) && !isFilterPill(el));
+  if (sduiEasy) {
+    sduiEasy.setAttribute('data-jh-apply-target', 'easy');
+    return { kind: 'easy', href: sduiEasy.getAttribute('href') || '' };
+  }
+
+  // 2. Classic jobs-apply-button or main action buttons/links
+  const candidates = Array.from(
+    document.querySelectorAll('button.jobs-apply-button, main button, main a')
+  ).filter((el) => isVisible(el) && !isFilterPill(el));
+
+  for (const el of candidates) {
+    const label = `${clean(el.getAttribute('aria-label'))} ${clean(el.innerText || el.textContent)}`.trim();
+    if (EASY_RE.test(label)) {
+      el.setAttribute('data-jh-apply-target', 'easy');
+      return { kind: 'easy', href: el.getAttribute('href') || '' };
+    }
+  }
+
+  for (const el of candidates) {
+    const aria = clean(el.getAttribute('aria-label'));
+    const txt = clean(el.innerText || el.textContent);
+    const href = el.getAttribute('href') || '';
+    if (
+      (el.className || '').includes('jobs-apply-button') ||
+      EXT_RE.test(txt) ||
+      EXT_RE.test(aria) ||
+      /company website|site-ul companiei|externalApply/i.test(`${aria} ${href}`)
+    ) {
+      el.setAttribute('data-jh-apply-target', 'external');
+      return { kind: 'external', href };
+    }
+  }
+
+  return { kind: 'none', href: '' };
+}
+"""
+
+WAIT_EASY_MODAL_JS = """
+() => {
+  const shadowHost = document.querySelector('[data-testid="interop-shadowdom"]');
+  if (shadowHost && shadowHost.shadowRoot) {
+    const d = shadowHost.shadowRoot.querySelector('[role="dialog"], [role="alertdialog"]');
+    if (d && d.getBoundingClientRect().height >= 100) return true;
+  }
+  const classic = document.querySelector(
+    '.artdeco-modal.jobs-easy-apply-modal, [class*="jobs-easy-apply-modal"], .artdeco-modal[role="dialog"]'
+  );
+  return Boolean(classic && classic.getBoundingClientRect().height >= 100);
+}
+"""
+
+CLEANUP_MODALS_JS = """
+() => {
+  const DISCARD_RE = /(discard|renun[tț]|anulare|nu salva)/i;
+  const CLOSE_RE = /(dismiss|close|done|[îi]nchide|terminat)/i;
+
+  const clickMatching = (root) => {
+    if (!root) return false;
+    // First handle "Save this application? -> Discard" confirmation dialog
+    const secBtn = root.querySelector('button[data-test-dialog-secondary-btn]');
+    if (secBtn && DISCARD_RE.test(secBtn.textContent || '')) {
+      secBtn.click();
+      return true;
+    }
+    for (const btn of root.querySelectorAll('button')) {
+      const lbl = `${btn.getAttribute('aria-label') || ''} ${btn.textContent || ''}`;
+      if (DISCARD_RE.test(lbl)) {
+        btn.click();
+        return true;
+      }
+    }
+    const dismiss =
+      root.querySelector('.artdeco-modal__dismiss') ||
+      Array.from(root.querySelectorAll('button')).find((b) =>
+        CLOSE_RE.test(`${b.getAttribute('aria-label') || ''} ${b.textContent || ''}`)
+      );
+    if (dismiss) {
+      dismiss.click();
+      return true;
+    }
+    return false;
+  };
+
+  const shadowHost = document.querySelector('[data-testid="interop-shadowdom"]');
+  if (shadowHost && shadowHost.shadowRoot) {
+    if (clickMatching(shadowHost.shadowRoot)) return true;
+  }
+  const modal = document.querySelector('.artdeco-modal, [role="dialog"], [role="alertdialog"]');
+  if (modal) return clickMatching(modal);
+  return false;
+}
+"""
+
+
+async def _cleanup_linkedin_modals(page: Page) -> None:
+    for _ in range(4):
+        clicked = await page.evaluate(CLEANUP_MODALS_JS)
+        if not clicked:
+            break
+        await asyncio.sleep(0.8)
 
 
 async def apply_to_linkedin_job(
@@ -32,60 +163,130 @@ async def apply_to_linkedin_job(
     Returns (ApplyOutcome, external_url_if_any).
     """
     await page.goto(job_url, wait_until="domcontentloaded", timeout=30000)
-    await rate_limiter.human_pause()
 
-    apply_btn = page.locator("button.jobs-apply-button").first
-    if await apply_btn.count() == 0:
+    # Wait up to ~10s for LinkedIn's SPA job header & Apply control to hydrate
+    ctrl: dict[str, Any] = {"kind": "none", "href": ""}
+    for _ in range(15):
+        ctrl = await page.evaluate(FIND_APPLY_CONTROL_JS)
+        if ctrl.get("kind") != "none":
+            break
+        await asyncio.sleep(0.7)
+
+    await rate_limiter.human_pause()
+    kind = ctrl.get("kind", "none")
+
+    if kind == "already_applied":
         return (
             ApplyOutcome(
                 success=False,
                 dry_run=dry_run,
                 platform="LinkedIn",
-                blocker_reason="Apply button not found (job may be closed or already applied).",
+                blocker_reason="Already applied to this job on LinkedIn.",
             ),
             "",
         )
 
-    btn_text = (await apply_btn.inner_text()).strip().lower()
-    is_easy_apply = "easy apply" in btn_text
-
-    if is_easy_apply:
-        await apply_btn.click()
-        await rate_limiter.human_pause()
-        outcome = await adaptive_agent.apply(
-            page=page,
-            company=company,
-            role_title=role_title,
-            cv_pdf_path=cv_pdf_path,
-            cv_summary_text=cv_summary_text,
-            dry_run=dry_run,
-            platform_name="LinkedIn Easy Apply",
+    if kind == "none":
+        return (
+            ApplyOutcome(
+                success=False,
+                dry_run=dry_run,
+                platform="LinkedIn",
+                blocker_reason="Apply button not found on LinkedIn job page (job may be closed or already applied).",
+            ),
+            "",
         )
-        return outcome, ""
 
-    # External Apply: clicking opens a new tab/page on the company's ATS
-    context = page.context
-    try:
-        async with context.expect_page(timeout=15000) as new_page_info:
-            await apply_btn.click()
-        ext_page = await new_page_info.value
-        await ext_page.wait_for_load_state("domcontentloaded", timeout=25000)
-        await rate_limiter.human_pause()
-        ext_url = ext_page.url
+    if kind == "easy":
+        target = page.locator("[data-jh-apply-target='easy']").first
+        await target.scroll_into_view_if_needed()
+        await target.click()
+
+        # Wait up to 8s for either SDUI Shadow-DOM modal or Classic Easy Apply modal
+        modal_ready = False
+        for _ in range(16):
+            if await page.evaluate(WAIT_EASY_MODAL_JS):
+                modal_ready = True
+                break
+            await asyncio.sleep(0.5)
+
+        if not modal_ready:
+            return (
+                ApplyOutcome(
+                    success=False,
+                    dry_run=dry_run,
+                    platform="LinkedIn Easy Apply",
+                    blocker_reason="Clicked Easy Apply, but the application modal did not open.",
+                ),
+                "",
+            )
+
+        await asyncio.sleep(0.8)
         try:
-            outcome = await ats_router.apply_external(
-                page=ext_page,
+            outcome = await adaptive_agent.apply(
+                page=page,
                 company=company,
                 role_title=role_title,
                 cv_pdf_path=cv_pdf_path,
                 cv_summary_text=cv_summary_text,
                 dry_run=dry_run,
+                platform_name="LinkedIn Easy Apply",
             )
-            return outcome, ext_url
+            return outcome, ""
         finally:
-            await ext_page.close()
+            await _cleanup_linkedin_modals(page)
+
+    # External Apply: may open a new browser tab OR navigate in-place OR expose an external href
+    context = page.context
+    raw_href = str(ctrl.get("href") or "").strip()
+    resolved_href = urljoin(page.url, raw_href) if raw_href else ""
+    target = page.locator("[data-jh-apply-target='external']").first
+
+    ext_page: Page | None = None
+    close_ext_page = False
+    try:
+        try:
+            async with context.expect_page(timeout=8000) as new_page_info:
+                await target.scroll_into_view_if_needed()
+                await target.click()
+            ext_page = await new_page_info.value
+            close_ext_page = True
+        except Exception:
+            # Check if the click navigated the current tab away from the LinkedIn job view
+            if "linkedin.com/jobs/" not in page.url.lower():
+                ext_page = page
+                close_ext_page = False
+            elif resolved_href and not resolved_href.lower().startswith("javascript:"):
+                ext_page = await context.new_page()
+                close_ext_page = True
+                await ext_page.goto(resolved_href, wait_until="domcontentloaded", timeout=25000)
+
+        if ext_page is None:
+            return (
+                ApplyOutcome(
+                    success=False,
+                    dry_run=dry_run,
+                    platform="External ATS",
+                    blocker_reason="External Apply button clicked, but no external ATS page opened.",
+                ),
+                resolved_href,
+            )
+
+        await ext_page.wait_for_load_state("domcontentloaded", timeout=25000)
+        await rate_limiter.human_pause()
+        ext_url = ext_page.url
+
+        outcome = await ats_router.apply_external(
+            page=ext_page,
+            company=company,
+            role_title=role_title,
+            cv_pdf_path=cv_pdf_path,
+            cv_summary_text=cv_summary_text,
+            dry_run=dry_run,
+        )
+        return outcome, ext_url
     except Exception as exc:
-        logger.warning("External Apply tab handling failed for %s: %s", company, exc)
+        logger.warning("External Apply handling failed for %s: %s", company, exc)
         return (
             ApplyOutcome(
                 success=False,
@@ -93,5 +294,11 @@ async def apply_to_linkedin_job(
                 platform="External ATS",
                 blocker_reason=f"Could not open or complete external apply page: {exc}",
             ),
-            "",
+            resolved_href,
         )
+    finally:
+        if close_ext_page and ext_page is not None:
+            try:
+                await ext_page.close()
+            except Exception:
+                pass

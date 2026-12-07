@@ -53,11 +53,22 @@ class GeminiClient:
             # Fallback for SDK versions that expect thinking_budget instead of thinking_level
             pass
 
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-            config=types.GenerateContentConfig(**config_kwargs),
-        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            if "thinking" in str(exc).lower() and "thinking_config" in config_kwargs:
+                config_kwargs.pop("thinking_config", None)
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
         raw_text = (response.text or "").strip()
         if not raw_text:
             raise RuntimeError("Gemini returned an empty response.")
