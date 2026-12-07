@@ -1,3 +1,10 @@
+FROM node:22-slim AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci || npm install
+COPY frontend/ ./
+RUN npm run build
+
 FROM mcr.microsoft.com/playwright/python:v1.48.0-noble
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -13,7 +20,10 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 COPY config/ ./config/
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
 RUN pip install --no-cache-dir -e .
 
-CMD ["jobhunter", "run-daemon"]
+EXPOSE 8000
+
+CMD ["jobhunter", "serve", "--host", "0.0.0.0", "--port", "8000"]

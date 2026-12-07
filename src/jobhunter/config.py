@@ -19,6 +19,7 @@ class SearchProfile(BaseModel):
     posted_within_seconds: int = 86400
     max_pages: int = 3
     enabled: bool = True
+    sources: list[str] = Field(default_factory=list)
 
 
 class SearchFilters(BaseModel):
@@ -31,6 +32,7 @@ class SearchFilters(BaseModel):
 class SearchConfig(BaseModel):
     profiles: list[SearchProfile] = Field(default_factory=list)
     filters: SearchFilters = Field(default_factory=SearchFilters)
+    ats_company_slugs: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class CandidatePersonal(BaseModel):
@@ -106,6 +108,21 @@ class Settings(BaseSettings):
     alert_email_from: str = ""
     alert_on_rejection: bool = False
 
+    # Developer Experience & Matching
+    developer_years_experience: float | None = None
+    experience_tolerance_years: float = 2.0
+    experience_max_over_years: float | None = None
+    experience_max_under_years: float | None = None
+    experience_allow_unspecified: bool = True
+
+    # Multi-Source Scraping & Universal UI
+    enabled_sources: str = (
+        "linkedin,ats_direct,devjob,ejobs,bestjobs,nofluffjobs,"
+        "justjoinit,remoteok,weworkremotely,indeed"
+    )
+    vision_fallback_enabled: bool = True
+    max_vision_calls_per_app: int = 3
+
     # Application Engine
     dry_run: bool = True
     adapt_cv: bool = True
@@ -126,6 +143,7 @@ class Settings(BaseSettings):
     gmail_poll_interval_minutes: int = 5
     apply_interval_minutes: int = 30
 
+<<<<<<< Updated upstream
     # Live Web Dashboard
     dashboard_enabled: bool = True
     dashboard_host: str = "0.0.0.0"
@@ -137,6 +155,31 @@ class Settings(BaseSettings):
     laya_device: str = "cpu"
     laya_gmail_enabled: bool = True
     laya_escalate_to_gemini: bool = True
+=======
+    def effective_years_experience(self, kb: CandidateKB) -> float:
+        """Return .env DEVELOPER_YEARS_EXPERIENCE when configured, else candidate_kb value."""
+        if self.developer_years_experience is not None:
+            return float(self.developer_years_experience)
+        return float(kb.preferences.total_years_experience)
+
+    def effective_max_over_years(self) -> float:
+        if self.experience_max_over_years is not None:
+            return float(self.experience_max_over_years)
+        return float(self.experience_tolerance_years)
+
+    def effective_max_under_years(self) -> float:
+        if self.experience_max_under_years is not None:
+            return float(self.experience_max_under_years)
+        return float(self.experience_tolerance_years)
+
+    @property
+    def parsed_enabled_sources(self) -> list[str]:
+        return [
+            s.strip().lower()
+            for s in self.enabled_sources.split(",")
+            if s.strip()
+        ]
+>>>>>>> Stashed changes
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

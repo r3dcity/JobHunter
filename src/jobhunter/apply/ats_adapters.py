@@ -21,6 +21,20 @@ ATS_HOST_MAP: dict[str, str] = {
     "myworkdayjobs.com": "Workday",
     "icims.com": "iCIMS",
     "taleo.net": "Taleo",
+    "teamtailor.com": "Teamtailor",
+    "personio.de": "Personio",
+    "personio.com": "Personio",
+    "bamboohr.com": "BambooHR",
+    "recruitee.com": "Recruitee",
+    "breezy.hr": "BreezyHR",
+    "applytojob.com": "JazzHR",
+    "comeet.com": "Comeet",
+    "dover.com": "Dover",
+    "ejobs.ro": "eJobs",
+    "bestjobs.eu": "BestJobs",
+    "devjob.ro": "DevJob",
+    "nofluffjobs.com": "NoFluffJobs",
+    "justjoin.it": "JustJoin.it",
 }
 
 
@@ -35,24 +49,26 @@ def detect_ats_platform(url: str) -> str:
 async def _fill_if_present(page: Page, selectors: list[str], value: str) -> bool:
     if not value:
         return False
-    for sel in selectors:
-        loc = page.locator(sel).first
-        if await loc.count() > 0:
+    for frame in page.frames:
+        for sel in selectors:
+            loc = frame.locator(sel).first
             try:
-                await loc.fill(value)
-                return True
+                if await loc.count() > 0:
+                    await loc.fill(value, timeout=2500)
+                    return True
             except Exception:
                 continue
     return False
 
 
 async def _upload_cv_if_present(page: Page, selectors: list[str], pdf_path: Path) -> bool:
-    for sel in selectors:
-        loc = page.locator(sel).first
-        if await loc.count() > 0:
+    for frame in page.frames:
+        for sel in selectors:
+            loc = frame.locator(sel).first
             try:
-                await loc.set_input_files(str(pdf_path))
-                return True
+                if await loc.count() > 0:
+                    await loc.set_input_files(str(pdf_path), timeout=3000)
+                    return True
             except Exception:
                 continue
     return False
@@ -93,7 +109,19 @@ async def prefill_known_ats_fields(
             filled["GitHub"] = p.github_url
         await _upload_cv_if_present(page, ["input[name='resume']", "input[type='file']"], cv_pdf_path)
 
-    elif platform in {"Ashby", "Workable", "SmartRecruiters"}:
+    elif platform in {
+        "Ashby",
+        "Workable",
+        "SmartRecruiters",
+        "Teamtailor",
+        "Personio",
+        "BambooHR",
+        "Recruitee",
+        "BreezyHR",
+        "JazzHR",
+        "Comeet",
+        "Dover",
+    }:
         if await _fill_if_present(page, ["input[name*='first' i]", "input[autocomplete='given-name']"], p.first_name):
             filled["First Name"] = p.first_name
         if await _fill_if_present(page, ["input[name*='last' i]", "input[autocomplete='family-name']"], p.last_name):

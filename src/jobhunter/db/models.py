@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -28,6 +29,7 @@ class Base(DeclarativeBase):
 class ApplicationStatus(str, enum.Enum):
     DISCOVERED = "Discovered"
     SKIPPED_LOW_MATCH = "Skipped - Low Match"
+    SKIPPED_EXPERIENCE = "Skipped - Experience Mismatch"
     TAILORING_CV = "Tailoring CV"
     APPLYING = "Applying"
     APPLIED = "Applied"
@@ -48,7 +50,12 @@ class Application(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     application_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
-    linkedin_job_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    linkedin_job_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(64), default="linkedin", index=True)
+    source_job_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    dedup_fingerprint: Mapped[str] = mapped_column(String(128), default="", index=True)
+    required_yoe_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    required_yoe_max: Mapped[float | None] = mapped_column(Float, nullable=True)
     company: Mapped[str] = mapped_column(String(256), index=True)
     role_title: Mapped[str] = mapped_column(String(256))
     location: Mapped[str] = mapped_column(String(256), default="")

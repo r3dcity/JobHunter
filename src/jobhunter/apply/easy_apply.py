@@ -220,6 +220,25 @@ async def apply_to_linkedin_job(
     """
     already_open = await _is_job_already_open_on_page(page, linkedin_job_id)
     if not already_open:
+        if linkedin_job_id:
+            # Open in a separate tab so the search-results page keeps its scroll & card state
+            detail_tab = await page.context.new_page()
+            try:
+                return await apply_to_linkedin_job(
+                    page=detail_tab,
+                    job_url=job_url,
+                    company=company,
+                    role_title=role_title,
+                    cv_pdf_path=cv_pdf_path,
+                    cv_summary_text=cv_summary_text,
+                    adaptive_agent=adaptive_agent,
+                    ats_router=ats_router,
+                    rate_limiter=rate_limiter,
+                    dry_run=dry_run,
+                    linkedin_job_id="",
+                )
+            finally:
+                await detail_tab.close()
         await page.goto(job_url, wait_until="domcontentloaded", timeout=25000)
         await asyncio.sleep(0.8)
 

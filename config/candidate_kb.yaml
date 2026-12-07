@@ -2,34 +2,34 @@
 # and external ATS screening forms accurately and consistently.
 
 personal:
-  first_name: "Alex"
-  last_name: "Candidate"
-  full_name: "Alex Candidate"
-  email: "you@gmail.com"
-  phone: "+1-555-0100"
-  city: "San Francisco"
-  state: "CA"
-  country: "United States"
-  postal_code: "94105"
-  linkedin_url: "https://www.linkedin.com/in/your-handle"
-  github_url: "https://github.com/your-handle"
-  portfolio_url: "https://your-portfolio.dev"
+  first_name: "Robert"
+  last_name: "Popa"
+  full_name: "Robert Popa"
+  email: "robertflorianp0372@gmail.com"
+  phone: "+40728922213"
+  city: "Bucharest"
+  state: "Bucharest"
+  country: "Romania"
+  postal_code: "000000"
+  linkedin_url: "https://www.linkedin.com/in/poparf"
+ # github_url: "https://github.com/your-handle"
+ # portfolio_url: "https://your-portfolio.dev"
 
 work_authorization:
   authorized_to_work: true
   requires_sponsorship: false
   authorized_countries:
-    - "United States"
+    - "Romania"
     - "European Union"
 
 preferences:
-  desired_salary_usd: 130000
-  minimum_salary_usd: 110000
+  desired_salary_usd: 60000
+  minimum_salary_usd: 35000
   notice_period_days: 14
   earliest_start_date: "2 weeks"
   willing_to_relocate: false
   remote_preferred: true
-  total_years_experience: 5
+  total_years_experience: 2
 
 # Spoken languages used by the ML Fit Engine to veto jobs requiring other mandatory languages
 spoken_languages:
@@ -39,13 +39,16 @@ spoken_languages:
 # Verified skills allowed during CV tailoring (prevents LLM hallucination)
 approved_skills:
   - "Python"
+  - "Security"
+  - "System administration"
+  - "Spring Security/SpringBoot"
   - "TypeScript"
   - "SQL"
   - "PostgreSQL"
   - "FastAPI"
   - "Docker"
-  - "Playwright"
-  - "AWS"
+  - "Java"
+  - "Spring"
   - "Google Cloud"
   - "REST APIs"
   - "Git"

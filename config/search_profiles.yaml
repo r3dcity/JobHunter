@@ -1,14 +1,23 @@
-# Search profiles used by the LinkedIn scraper.
-# Customize keywords, locations, filters, and company exclusions.
+# Search profiles used by the multi-source job scrapers.
+# Customize keywords, locations, per-profile sources (optional), filters, and ATS company slugs.
 
 profiles:
   - name: "Backend / Full-Stack Remote"
-    keywords: "Software Engineer Python"
-    location: "United States"
+    keywords: "Java Backend Developer"
+    location: "Romania"
+    remote_only: false
+    easy_apply_only: false          # false = includes both Easy Apply and external ATS jobs
+    posted_within_seconds: 604800    # past 24 hours (86400) or past week (604800)
+    max_pages: 10
+    enabled: true
+
+  - name: "Backend International"
+    keywords: "Java Backend Developer"
+    location: "European Union"
     remote_only: true
     easy_apply_only: false          # false = includes both Easy Apply and external ATS jobs
-    posted_within_seconds: 86400    # past 24 hours (86400) or past week (604800)
-    max_pages: 3
+    posted_within_seconds: 604800    # past 24 hours (86400) or past week (604800)
+    max_pages: 10
     enabled: true
 
   - name: "AI / Automation Engineer"
@@ -16,14 +25,23 @@ profiles:
     location: "European Union"
     remote_only: true
     easy_apply_only: false
-    posted_within_seconds: 86400
-    max_pages: 2
+    posted_within_seconds: 604800
+    max_pages: 10
+    enabled: true
+
+  - name: "software developer"
+    keywords: "software developer engineeer"
+    location: "Romania"
+    remote_only: false
+    easy_apply_only: false
+    posted_within_seconds: 604800
+    max_pages: 10
     enabled: true
 
 filters:
-  min_fit_score: 70
+  min_fit_score: 50
   company_blacklist:
-    - "Current Employer Inc"
+    - "IT Smart Systems"
   title_exclude_keywords:
     - "Intern"
     - "Director"
@@ -31,5 +49,4 @@ filters:
     - "Principal"
     - "Unpaid"
   description_exclude_keywords:
-    - "TS/SCI"
-    - "Active Security Clearance"
+    - "Work from office"

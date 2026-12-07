@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
+import re
+from typing import Any
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from jobhunter.db.models import (
@@ -22,11 +25,96 @@ from jobhunter.db.models import (
 )
 
 
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(s\.?r\.?l\.?|s\.?a\.?|inc\.?|llc|ltd\.?|gmbh|corp\.?|co\.?|plc|b\.?v\.?|ag|technologies|technology|software|solutions)\b",
+    re.I,
+)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+SOURCE_PREFIX_MAP: dict[str, str] = {
+    "linkedin": "li",
+    "greenhouse": "gh",
+    "lever": "lv",
+    "ashby": "ash",
+    "workable": "wk",
+    "devjob": "dj",
+    "ejobs": "ej",
+    "bestjobs": "bj",
+    "nofluffjobs": "nfj",
+    "justjoinit": "jji",
+    "remoteok": "rok",
+    "weworkremotely": "wwr",
+    "indeed": "ind",
+    "glassdoor": "gd",
+    "wellfound": "wf",
+}
+
+
+def compute_dedup_fingerprint(company: str, role_title: str, location: str = "") -> str:
+    """Compute a normalized cross-platform fingerprint for (company, role_title)."""
+    comp_norm = _LEGAL_SUFFIX_RE.sub(" ", (company or "").lower())
+    comp_norm = _NON_ALNUM_RE.sub(" ", comp_norm).strip()
+    title_norm = _NON_ALNUM_RE.sub(" ", (role_title or "").lower()).strip()
+    raw = f"{comp_norm}|{title_norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def build_application_id(source: str, source_job_id: str) -> str:
+    src = (source or "linkedin").strip().lower()
+    prefix = SOURCE_PREFIX_MAP.get(src, src[:6] or "job")
+    clean_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(source_job_id).strip())[:96]
+    return f"{prefix}-{clean_id}"
+
+
 class Repository:
     def __init__(self, database_url: str) -> None:
         self.engine = create_engine(database_url, future=True)
+        if database_url.startswith("sqlite"):
+            @event.listens_for(self.engine, "connect")
+            def _set_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA busy_timeout=5000;")
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL;")
+                except Exception:
+                    pass
+                cursor.close()
         Base.metadata.create_all(self.engine)
+        self._ensure_schema_migrations()
         self._session_factory = sessionmaker(self.engine, expire_on_commit=False)
+
+    def _ensure_schema_migrations(self) -> None:
+        """Non-destructively migrate existing SQLite databases with new multi-source & YoE columns."""
+        if not str(self.engine.url).startswith("sqlite"):
+            return
+        required_columns: dict[str, str] = {
+            "source": "VARCHAR(64) DEFAULT 'linkedin'",
+            "source_job_id": "VARCHAR(128) DEFAULT ''",
+            "dedup_fingerprint": "VARCHAR(128) DEFAULT ''",
+            "required_yoe_min": "FLOAT",
+            "required_yoe_max": "FLOAT",
+        }
+        with self.engine.begin() as conn:
+            rows = conn.execute(text("PRAGMA table_info(applications)")).fetchall()
+            existing = {row[1] for row in rows}
+            added_any = False
+            for col_name, col_def in required_columns.items():
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE applications ADD COLUMN {col_name} {col_def}"))
+                    added_any = True
+            if added_any:
+                conn.execute(
+                    text(
+                        "UPDATE applications SET source = 'linkedin' "
+                        "WHERE source IS NULL OR source = ''"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "UPDATE applications SET source_job_id = linkedin_job_id "
+                        "WHERE source_job_id IS NULL OR source_job_id = ''"
+                    )
+                )
 
     def session(self) -> Session:
         return self._session_factory()
@@ -45,10 +133,39 @@ class Repository:
                 select(Application).where(Application.application_id == application_id)
             )
 
+    def find_duplicate_application(
+        self,
+        *,
+        source: str,
+        source_job_id: str,
+        dedup_fingerprint: str = "",
+    ) -> Application | None:
+        """Find an existing application by (source, source_job_id), legacy linkedin_job_id, or cross-site fingerprint."""
+        app_id = build_application_id(source, source_job_id)
+        with self.session() as db:
+            existing = db.scalar(
+                select(Application).where(
+                    or_(
+                        Application.application_id == app_id,
+                        (Application.source == source) & (Application.source_job_id == source_job_id),
+                        Application.linkedin_job_id == source_job_id,
+                    )
+                )
+            )
+            if existing is not None:
+                return existing
+            if dedup_fingerprint:
+                return db.scalar(
+                    select(Application).where(Application.dedup_fingerprint == dedup_fingerprint)
+                )
+            return None
+
     def upsert_application(
         self,
         *,
-        linkedin_job_id: str,
+        linkedin_job_id: str = "",
+        source: str = "linkedin",
+        source_job_id: str = "",
         company: str,
         role_title: str,
         job_url: str,
@@ -58,17 +175,34 @@ class Repository:
         job_description: str = "",
         fit_score: int = 0,
         fit_reasoning: str = "",
+        required_yoe_min: float | None = None,
+        required_yoe_max: float | None = None,
         status: ApplicationStatus = ApplicationStatus.DISCOVERED,
     ) -> Application:
-        app_id = f"li-{linkedin_job_id}"
+        eff_source = (source or "linkedin").strip().lower()
+        eff_source_job_id = source_job_id or linkedin_job_id
+        app_id = build_application_id(eff_source, eff_source_job_id)
+        legacy_key = linkedin_job_id or (eff_source_job_id if eff_source == "linkedin" else app_id)
+        fingerprint = compute_dedup_fingerprint(company, role_title, location)
+
         with self.session() as db:
             existing = db.scalar(
-                select(Application).where(Application.linkedin_job_id == linkedin_job_id)
+                select(Application).where(
+                    or_(
+                        Application.application_id == app_id,
+                        Application.linkedin_job_id == legacy_key,
+                    )
+                )
             )
             if existing is None:
                 existing = Application(
                     application_id=app_id,
-                    linkedin_job_id=linkedin_job_id,
+                    linkedin_job_id=legacy_key,
+                    source=eff_source,
+                    source_job_id=eff_source_job_id,
+                    dedup_fingerprint=fingerprint,
+                    required_yoe_min=required_yoe_min,
+                    required_yoe_max=required_yoe_max,
                     company=company,
                     role_title=role_title,
                     location=location,
@@ -82,11 +216,18 @@ class Repository:
                 )
                 db.add(existing)
             else:
+                existing.source = eff_source or existing.source
+                existing.source_job_id = eff_source_job_id or existing.source_job_id
+                existing.dedup_fingerprint = fingerprint or existing.dedup_fingerprint
                 existing.company = company or existing.company
                 existing.role_title = role_title or existing.role_title
                 existing.location = location or existing.location
                 existing.platform = platform or existing.platform
                 existing.external_url = external_url or existing.external_url
+                if required_yoe_min is not None:
+                    existing.required_yoe_min = required_yoe_min
+                if required_yoe_max is not None:
+                    existing.required_yoe_max = required_yoe_max
                 if job_description:
                     existing.job_description = job_description
                 if fit_score:
@@ -143,6 +284,67 @@ class Repository:
                 )
             )
             return int(count or 0)
+
+    def list_applications_filtered(
+        self,
+        *,
+        status: ApplicationStatus | None = None,
+        search: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> tuple[list[Application], int]:
+        with self.session() as db:
+            stmt = select(Application)
+            count_stmt = select(func.count(Application.id))
+
+            if status is not None:
+                stmt = stmt.where(Application.status == status)
+                count_stmt = count_stmt.where(Application.status == status)
+
+            if search:
+                pattern = f"%{search.strip()}%"
+                cond = or_(
+                    Application.company.ilike(pattern),
+                    Application.role_title.ilike(pattern),
+                    Application.location.ilike(pattern),
+                    Application.platform.ilike(pattern),
+                )
+                stmt = stmt.where(cond)
+                count_stmt = count_stmt.where(cond)
+
+            stmt = (
+                stmt.order_by(Application.updated_at.desc(), Application.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+            items = list(db.scalars(stmt))
+            total = int(db.scalar(count_stmt) or 0)
+            return items, total
+
+    def get_application_stats(self) -> dict[str, Any]:
+        with self.session() as db:
+            rows = db.execute(
+                select(Application.status, func.count(Application.id)).group_by(Application.status)
+            ).all()
+            by_status = {status.value: int(count) for status, count in rows}
+            total = sum(by_status.values())
+
+            platform_rows = db.execute(
+                select(Application.platform, func.count(Application.id)).group_by(Application.platform)
+            ).all()
+            by_platform = {str(platform): int(count) for platform, count in platform_rows}
+
+        return {
+            "total": total,
+            "applied_today": self.count_applications_today(),
+            "by_status": by_status,
+            "by_platform": by_platform,
+        }
+
+    def list_recent_email_events(self, limit: int = 25) -> list[EmailEvent]:
+        with self.session() as db:
+            stmt = select(EmailEvent).order_by(EmailEvent.received_at.desc()).limit(limit)
+            return list(db.scalars(stmt))
 
     # --- Tailored CVs ---
 

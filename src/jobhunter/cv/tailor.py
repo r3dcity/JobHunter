@@ -7,7 +7,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,7 @@ from jobhunter.config import CandidateKB
 from jobhunter.cv.docx_parser import ParsedCV, apply_edits_to_docx, parse_docx_cv
 from jobhunter.cv.pdf_renderer import convert_docx_to_pdf
 from jobhunter.cv.verifier import verify_pdf_page_count, verify_tailored_replacements
+from jobhunter.matching.experience_matcher import YoEEvaluation, evaluate_yoe_window
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +35,15 @@ class ParagraphEdit(BaseModel):
     new_text: str
 
 
+SeniorityLevel = Literal["intern", "junior", "mid", "senior", "staff_plus", "unspecified"]
+
+
 class TailorPlan(BaseModel):
     fit_score: int = Field(ge=0, le=100)
     fit_reasoning: str
+    required_min_years: float | None = None
+    required_max_years: float | None = None
+    inferred_seniority: SeniorityLevel = "unspecified"
     keywords_emphasized: list[str] = Field(default_factory=list)
     edits: list[ParagraphEdit] = Field(default_factory=list)
 
@@ -44,21 +51,34 @@ class TailorPlan(BaseModel):
 class FitScoreOnly(BaseModel):
     fit_score: int = Field(ge=0, le=100)
     fit_reasoning: str
+    required_min_years: float | None = None
+    required_max_years: float | None = None
+    inferred_seniority: SeniorityLevel = "unspecified"
 
 
 @dataclass
 class TailoredCVArtifact:
-    docx_path: Path
+    docx_path: Path | None
     pdf_path: Path | None
     fit_score: int
     fit_reasoning: str
     keywords_emphasized: list[str]
     page_count: int
     warnings: list[str]
+    required_min_years: float | None = None
+    required_max_years: float | None = None
+    inferred_seniority: str = "unspecified"
+    experience_allowed: bool = True
+    experience_reasoning: str = ""
 
 
 SCORE_ONLY_INSTRUCTION = """You are a technical recruiter scoring how well a candidate's CV matches a Job Description (0-100).
-Return JSON with `fit_score` (0-100) and a concise 1-sentence `fit_reasoning`.
+Return JSON with:
+- `fit_score` (0-100)
+- `fit_reasoning` (concise 1-sentence explanation)
+- `required_min_years` (float or null): minimum years of professional experience required for the role (ignore company age/history sentences and optional nice-to-haves)
+- `required_max_years` (float or null): maximum years if a range is stated (e.g., 2-4 years -> min=2, max=4), otherwise null
+- `inferred_seniority`: one of "intern", "junior", "mid", "senior", "staff_plus", "unspecified" based on title & responsibilities even if numeric years are omitted.
 """
 
 
@@ -78,6 +98,9 @@ HOW TO ADAPT THE CV:
    - Keep each edited block similar in length to the original (-15% to +35%) so page count does not expand.
    - If the original `text` starts with a bullet character (`-`, `•`, `*`), keep that same leading bullet character. If it has NO leading bullet character (Word XML list), do NOT add a leading `-` or `•`.
    - Whenever `editable_blocks` is non-empty, you MUST return concrete keyword-adapting `edits` covering Summary, Skills, and the most relevant Experience bullets—NEVER return an empty `edits` array!
+4. EXPERIENCE EXTRACTION:
+   - Set `required_min_years` (float or null) and `required_max_years` (float or null) from the mandatory experience requirements in the Job Description (ignoring company history/age).
+   - Set `inferred_seniority` ("intern", "junior", "mid", "senior", "staff_plus", or "unspecified") based on the role's title, scope, and responsibilities.
 """
 
 
@@ -111,13 +134,40 @@ class CVTailorService:
         candidate_kb: CandidateKB,
         output_dir: Path,
         max_pages: int = 2,
+        dev_yoe: float | None = None,
+        experience_max_over: float = 2.0,
+        experience_max_under: float = 2.0,
+        experience_allow_unspecified: bool = True,
     ) -> None:
         self.llm = llm
         self.candidate_kb = candidate_kb
         self.output_dir = output_dir
         self.max_pages = max_pages
+        self.dev_yoe = dev_yoe
+        self.experience_max_over = experience_max_over
+        self.experience_max_under = experience_max_under
+        self.experience_allow_unspecified = experience_allow_unspecified
         self._cached_master_pages: dict[str, int] = {}
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def evaluate_llm_experience(
+        self,
+        *,
+        req_min_years: float | None,
+        req_max_years: float | None,
+        inferred_seniority: str,
+    ) -> YoEEvaluation:
+        if self.dev_yoe is None:
+            return YoEEvaluation(True, req_min_years, req_max_years, inferred_seniority, "")
+        return evaluate_yoe_window(
+            dev_yoe=self.dev_yoe,
+            max_over=self.experience_max_over,
+            max_under=self.experience_max_under,
+            req_min=req_min_years,
+            req_max=req_max_years,
+            inferred_seniority=inferred_seniority,
+            allow_unspecified=self.experience_allow_unspecified,
+        )
 
     def score_for_job(
         self,
@@ -187,6 +237,33 @@ class CVTailorService:
         )
         assert isinstance(plan, TailorPlan)
 
+        yoe_eval = self.evaluate_llm_experience(
+            req_min_years=plan.required_min_years,
+            req_max_years=plan.required_max_years,
+            inferred_seniority=plan.inferred_seniority,
+        )
+        if not yoe_eval.allowed:
+            logger.info(
+                "Stage-2 YoE mismatch for %s — %s: %s",
+                company,
+                role_title,
+                yoe_eval.reason,
+            )
+            return TailoredCVArtifact(
+                docx_path=None,
+                pdf_path=None,
+                fit_score=plan.fit_score,
+                fit_reasoning=plan.fit_reasoning,
+                keywords_emphasized=plan.keywords_emphasized,
+                page_count=0,
+                warnings=[],
+                required_min_years=yoe_eval.req_min_years,
+                required_max_years=yoe_eval.req_max_years,
+                inferred_seniority=yoe_eval.inferred_seniority,
+                experience_allowed=False,
+                experience_reasoning=yoe_eval.reason,
+            )
+
         proposed = {
             edit.block_id: edit.new_text
             for edit in plan.edits
@@ -253,4 +330,9 @@ class CVTailorService:
             keywords_emphasized=plan.keywords_emphasized,
             page_count=page_count,
             warnings=warnings,
+            required_min_years=yoe_eval.req_min_years,
+            required_max_years=yoe_eval.req_max_years,
+            inferred_seniority=yoe_eval.inferred_seniority,
+            experience_allowed=True,
+            experience_reasoning=yoe_eval.reason,
         )

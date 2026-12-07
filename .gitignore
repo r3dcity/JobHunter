@@ -22,3 +22,7 @@ data/
 *.sqlite3
 *.pdf
 !tests/fixtures/*.pdf
+
+# Frontend
+frontend/node_modules/
+frontend/dist/

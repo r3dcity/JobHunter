@@ -550,8 +550,8 @@ async def iter_profile_jobs(
                     continue
 
                 try:
-                    await card_loc.scroll_into_view_if_needed()
-                    await card_loc.click()
+                    await card_loc.scroll_into_view_if_needed(timeout=5000)
+                    await card_loc.click(timeout=5000)
                     await _wait_for_detail_update(page, pre_job_id)
                     await page.evaluate(EXPAND_DESCRIPTION_JS)
                     await asyncio.sleep(0.4)
@@ -605,8 +605,25 @@ async def iter_profile_jobs(
                     )
                     yield job
                     await asyncio.sleep(0.8)
+                    if "/jobs/search" not in page.url:
+                        logger.info(
+                            "Search page navigated away (%s); restoring '%s' page %d...",
+                            page.url,
+                            profile.name,
+                            page_num,
+                        )
+                        await page.goto(
+                            build_linkedin_search_url(profile, start=page_idx * 25),
+                            wait_until="domcontentloaded",
+                            timeout=30000,
+                        )
+                        try:
+                            await page.wait_for_selector(ANY_LIST_READY_SELECTOR, timeout=15000)
+                        except Exception:
+                            pass
+                        break
                 except Exception as exc:
-                    logger.debug("Error extracting card token=%s: %s", token, exc)
+                    logger.warning("Skipping card token=%s due to extraction error: %s", token, exc)
                     continue
 
             scroll_state: dict[str, Any] = await page.evaluate(SCROLL_LIST_STEP_JS, 520)

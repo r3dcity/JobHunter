@@ -79,3 +79,56 @@ class GeminiClient:
             # Strip markdown fences if the model wrapped JSON unexpectedly
             cleaned = raw_text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
             return response_schema.model_validate(json.loads(cleaned))
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
+    def generate_multimodal_json(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        response_schema: type[T],
+    ) -> T:
+        """Generate a schema-validated Pydantic object from text + screenshot image bytes."""
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+        contents: list[Any] = [prompt, image_part]
+
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "response_schema": response_schema,
+        }
+        try:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=self.thinking_level
+            )
+        except Exception:
+            pass
+
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=contents,
+                config=types.GenerateContentConfig(**config_kwargs),
+            )
+        except Exception as exc:
+            if "thinking" in str(exc).lower() and "thinking_config" in config_kwargs:
+                config_kwargs.pop("thinking_config", None)
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+            else:
+                raise
+
+        raw_text = (response.text or "").strip()
+        if not raw_text:
+            raise RuntimeError("Gemini multimodal returned an empty response.")
+
+        try:
+            return response_schema.model_validate_json(raw_text)
+        except Exception:
+            cleaned = raw_text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+            return response_schema.model_validate(json.loads(cleaned))

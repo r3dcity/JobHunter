@@ -8,13 +8,27 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from playwright.async_api import Page
+from playwright.async_api import Frame, Page
 from pydantic import BaseModel, Field
 
 from jobhunter.apply.rate_limiter import RateLimiter
+from jobhunter.apply.universal_ui.dom_graph import (
+    extract_multiframe_snapshot,
+    resolve_frame_locator,
+)
+from jobhunter.apply.universal_ui.vision_som import execute_vision_som_step
+from jobhunter.apply.universal_ui.widget_primitives import (
+    fill_contenteditable,
+    fill_custom_dropdown,
+    upload_file_universal,
+    wait_for_dom_settled,
+)
 from jobhunter.config import CandidateKB
+
+if TYPE_CHECKING:
+    from jobhunter.db.repository import Repository
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +47,7 @@ class FormFieldDescriptor(BaseModel):
     field_id: str
     tag: str
     input_type: str = ""
+    widget_kind: str = "native"
     label: str = ""
     name: str = ""
     placeholder: str = ""
@@ -334,9 +349,13 @@ NEXT_BTN_RE = re.compile(
 
 async def detect_human_blocker(page: Page) -> str:
     """Detect CAPTCHAs or mandatory account/OTP walls without ever attempting to bypass them."""
-    for sel in CAPTCHA_SELECTORS:
-        if await page.locator(sel).count() > 0:
-            return f"Anti-bot / CAPTCHA gate detected ({sel}). Human action required."
+    for frame in page.frames:
+        for sel in CAPTCHA_SELECTORS:
+            try:
+                if await frame.locator(sel).count() > 0:
+                    return f"Anti-bot / CAPTCHA gate detected ({sel}). Human action required."
+            except Exception:
+                continue
 
     body_text: str = await page.evaluate(READ_ALL_VISIBLE_TEXT_JS)
     url_l = page.url.lower()
@@ -347,8 +366,14 @@ async def detect_human_blocker(page: Page) -> str:
 
 
 async def is_submission_confirmed(page: Page) -> bool:
-    body_text: str = await page.evaluate(READ_ALL_VISIBLE_TEXT_JS)
-    return any(marker in body_text for marker in CONFIRMATION_MARKERS)
+    for frame in page.frames:
+        try:
+            body_text: str = await frame.evaluate(READ_ALL_VISIBLE_TEXT_JS)
+            if any(marker in body_text for marker in CONFIRMATION_MARKERS):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 class AdaptiveDOMFormAgent:
@@ -362,12 +387,25 @@ class AdaptiveDOMFormAgent:
         rate_limiter: RateLimiter,
         screenshot_dir: Path,
         max_steps: int = 10,
+        vision_fallback_enabled: bool = True,
+        max_vision_calls: int = 3,
+        repo: Repository | None = None,
     ) -> None:
         self.llm = llm
         self.candidate_kb = candidate_kb
         self.rate_limiter = rate_limiter
         self.screenshot_dir = screenshot_dir
         self.max_steps = max_steps
+        self.vision_fallback_enabled = vision_fallback_enabled
+        self.max_vision_calls = max_vision_calls
+        self.repo = repo
+
+    def _can_use_vision(self, vision_calls_used: int) -> bool:
+        return (
+            self.vision_fallback_enabled
+            and vision_calls_used < self.max_vision_calls
+            and hasattr(self.llm, "generate_multimodal_json")
+        )
 
     async def apply(
         self,
@@ -382,6 +420,8 @@ class AdaptiveDOMFormAgent:
     ) -> ApplyOutcome:
         drafted_answers: dict[str, str] = {}
         scope_to_modal = platform_name == "LinkedIn Easy Apply"
+        prev_state_sig = ""
+        vision_calls_used = 0
 
         for step in range(1, self.max_steps + 1):
             blocker = await detect_human_blocker(page)
@@ -402,8 +442,8 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            snapshot: dict[str, Any] = await page.evaluate(EXTRACT_SNAPSHOT_JS, scope_to_modal)
-            if scope_to_modal and not snapshot.get("modal_found"):
+            mf_snapshot = await extract_multiframe_snapshot(page, scope_to_modal=scope_to_modal)
+            if scope_to_modal and not mf_snapshot.modal_found:
                 return ApplyOutcome(
                     success=False,
                     dry_run=dry_run,
@@ -412,9 +452,72 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            fields = [FormFieldDescriptor.model_validate(f) for f in snapshot.get("fields", [])]
-            buttons = [ButtonDescriptor.model_validate(b) for b in snapshot.get("buttons", [])]
-            errors: list[str] = snapshot.get("errors", [])
+            fields = [FormFieldDescriptor.model_validate(f) for f in mf_snapshot.fields]
+            buttons = [ButtonDescriptor.model_validate(b) for b in mf_snapshot.buttons]
+            errors: list[str] = mf_snapshot.errors
+            frame_map = mf_snapshot.frame_by_prefix
+
+            state_sig = json.dumps(
+                {
+                    "url": page.url,
+                    "fields": [(f.field_id, f.current_value) for f in fields],
+                    "errors": errors,
+                },
+                sort_keys=True,
+            )
+            is_stalled = (step > 1 and state_sig == prev_state_sig) or (not fields and not buttons)
+            prev_state_sig = state_sig
+
+            # Layer 3: Set-of-Mark Multimodal Vision Fallback when DOM/ARIA stalls or finds 0 controls
+            if is_stalled and self._can_use_vision(vision_calls_used):
+                vision_calls_used += 1
+                logger.info(
+                    "Escalating step %d on %s (%s) to Layer 3 Vision SoM (%d/%d)...",
+                    step,
+                    company,
+                    platform_name,
+                    vision_calls_used,
+                    self.max_vision_calls,
+                )
+                vplan, executed = await execute_vision_som_step(
+                    page=page,
+                    llm=self.llm,  # type: ignore[arg-type]
+                    candidate_kb=self.candidate_kb,
+                    company=company,
+                    role_title=role_title,
+                    cv_pdf_path=cv_pdf_path,
+                    dry_run=dry_run,
+                )
+                if vplan.is_human_blocker:
+                    return ApplyOutcome(
+                        success=False,
+                        dry_run=dry_run,
+                        platform=platform_name,
+                        blocker_reason=vplan.blocker_description
+                        or "Human gate detected via Vision fallback.",
+                        drafted_answers=drafted_answers,
+                    )
+                if vplan.is_confirmation_page:
+                    return ApplyOutcome(
+                        success=True,
+                        dry_run=dry_run,
+                        platform=platform_name,
+                        drafted_answers=drafted_answers,
+                    )
+                if vplan.is_final_submit and dry_run:
+                    safe_comp = re.sub(r"[^A-Za-z0-9]+", "_", company).strip("_")[:20] or "company"
+                    shot = self.screenshot_dir / f"dry_run_{safe_comp}_vision_step{step}.png"
+                    await page.screenshot(path=str(shot), full_page=False)
+                    return ApplyOutcome(
+                        success=True,
+                        dry_run=True,
+                        platform=platform_name,
+                        drafted_answers=drafted_answers,
+                        screenshot_path=str(shot),
+                    )
+                if executed > 0:
+                    await self.rate_limiter.step_pause()
+                    continue
 
             if not fields and not buttons:
                 return ApplyOutcome(
@@ -436,6 +539,7 @@ class AdaptiveDOMFormAgent:
 
             field_by_id = {f.field_id: f for f in fields}
             unanswerable_reasons: list[str] = []
+            did_conditional_click = False
 
             for act in plan.actions:
                 fdesc = field_by_id.get(act.field_id)
@@ -443,29 +547,57 @@ class AdaptiveDOMFormAgent:
 
                 if act.action == "unanswerable":
                     unanswerable_reasons.append(f"{label}: {act.reason or 'missing info'}")
+                    if self.repo is not None:
+                        try:
+                            self.repo.record_unknown_question(
+                                platform=platform_name,
+                                company=company,
+                                question_text=label,
+                                generated_answer="",
+                                was_unanswerable=True,
+                            )
+                        except Exception:
+                            pass
                     continue
                 if act.action == "skip":
                     continue
 
-                locator = page.locator(f"[data-jh-id='{act.field_id}']").first
+                owner_frame, locator = resolve_frame_locator(
+                    page,
+                    attr_name="data-jh-id",
+                    token=act.field_id,
+                    frame_by_prefix=frame_map,
+                )
                 if await locator.count() == 0:
                     continue
 
                 try:
                     if act.action == "upload_cv":
-                        await locator.set_input_files(str(cv_pdf_path), timeout=3000)
-                        drafted_answers[label] = cv_pdf_path.name
+                        ok = await upload_file_universal(owner_frame, page, locator, cv_pdf_path)
+                        if ok:
+                            drafted_answers[label] = cv_pdf_path.name
                     elif act.action == "fill":
-                        await locator.fill(act.value, timeout=3000)
+                        if fdesc and fdesc.widget_kind == "custom_dropdown":
+                            await fill_custom_dropdown(owner_frame, page, locator, act.value)
+                            did_conditional_click = True
+                        elif fdesc and fdesc.widget_kind == "contenteditable":
+                            await fill_contenteditable(locator, act.value)
+                        else:
+                            await locator.fill(act.value, timeout=3000)
+                            if fdesc and fdesc.is_autocomplete:
+                                await self._select_autocomplete_option(owner_frame)
                         drafted_answers[label] = act.value
-                        if fdesc and fdesc.is_autocomplete:
-                            await self._select_autocomplete_option(page)
                     elif act.action == "select":
-                        await self._select_dropdown_option(locator, act.value, fdesc)
+                        if fdesc and fdesc.widget_kind == "custom_dropdown":
+                            await fill_custom_dropdown(owner_frame, page, locator, act.value)
+                        else:
+                            await self._select_dropdown_option(locator, act.value, fdesc)
                         drafted_answers[label] = act.value
+                        did_conditional_click = True
                     elif act.action == "click":
-                        await self._click_control_or_label(page, locator, act.field_id)
+                        await self._click_control_or_label(owner_frame, locator, act.field_id)
                         drafted_answers[label] = act.value or "selected"
+                        did_conditional_click = True
                 except Exception as exc:
                     logger.debug("Field %s (%s) action failed: %s", act.field_id, label, exc)
 
@@ -478,7 +610,21 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            btn_locator, btn_meta, is_final = await self._resolve_next_button(page, plan, buttons)
+            if did_conditional_click:
+                await wait_for_dom_settled(page.main_frame, wait_ms=350)
+                # Check if clicking a radio/dropdown dynamically revealed new required empty fields
+                post_snap = await extract_multiframe_snapshot(page, scope_to_modal=scope_to_modal)
+                if len(post_snap.fields) > len(fields):
+                    logger.debug(
+                        "Dynamic conditional fields revealed (%d -> %d); re-evaluating before Next.",
+                        len(fields),
+                        len(post_snap.fields),
+                    )
+                    continue
+
+            btn_locator, btn_meta, is_final = await self._resolve_next_button(
+                page, plan, buttons, frame_map
+            )
 
             if is_final and dry_run:
                 safe_comp = re.sub(r"[^A-Za-z0-9]+", "_", company).strip("_")[:20] or "company"
@@ -584,9 +730,9 @@ class AdaptiveDOMFormAgent:
             )
         )
 
-    async def _select_autocomplete_option(self, page: Page) -> None:
+    async def _select_autocomplete_option(self, root: Page | Frame) -> None:
         await asyncio.sleep(0.4)
-        option = page.locator(
+        option = root.locator(
             "[role='listbox'] [role='option'], "
             ".basic-typeahead__selectable, "
             ".search-typeahead-v2__hit"
@@ -616,8 +762,8 @@ class AdaptiveDOMFormAgent:
                     await locator.select_option(label=opt, timeout=2000)
                     return
 
-    async def _click_control_or_label(self, page: Page, locator: Any, field_id: str) -> None:
-        label_loc = page.locator(f"[data-jh-label-id='{field_id}']").first
+    async def _click_control_or_label(self, root: Page | Frame, locator: Any, field_id: str) -> None:
+        label_loc = root.locator(f"[data-jh-label-id='{field_id}']").first
         if await label_loc.count() > 0:
             try:
                 if await label_loc.is_visible():
@@ -632,8 +778,10 @@ class AdaptiveDOMFormAgent:
         page: Page,
         plan: FormFillPlan,
         buttons: list[ButtonDescriptor],
+        frame_map: dict[str, Frame] | None = None,
     ) -> tuple[Any | None, ButtonDescriptor | None, bool]:
         is_final = plan.is_final_submit
+        fmap = frame_map or {"f0_": page.main_frame}
 
         if plan.next_button_id:
             matched_meta = next((b for b in buttons if b.button_id == plan.next_button_id), None)
@@ -641,19 +789,25 @@ class AdaptiveDOMFormAgent:
                 combined = f"{matched_meta.text} {matched_meta.aria_label}"
                 if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(matched_meta.text):
                     is_final = True
-            by_id = page.locator(f"[data-jh-btn-id='{plan.next_button_id}']").first
+            _, by_id = resolve_frame_locator(
+                page, attr_name="data-jh-btn-id", token=plan.next_button_id, frame_by_prefix=fmap
+            )
             if await by_id.count() > 0:
                 return by_id, matched_meta, is_final
 
         for b in buttons:
             combined = f"{b.text} {b.aria_label}"
             if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
-                loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
+                _, loc = resolve_frame_locator(
+                    page, attr_name="data-jh-btn-id", token=b.button_id, frame_by_prefix=fmap
+                )
                 return (loc if await loc.count() > 0 else None), b, True
         for b in buttons:
             combined = f"{b.text} {b.aria_label}"
             if NEXT_BTN_RE.search(combined):
-                loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
+                _, loc = resolve_frame_locator(
+                    page, attr_name="data-jh-btn-id", token=b.button_id, frame_by_prefix=fmap
+                )
                 return (loc if await loc.count() > 0 else None), b, False
 
         if plan.next_button_text:
