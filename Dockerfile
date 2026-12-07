@@ -5,7 +5,7 @@ RUN npm ci || npm install
 COPY frontend/ ./
 RUN npm run build
 
-FROM mcr.microsoft.com/playwright/python:v1.48.0-noble
+FROM mcr.microsoft.com/playwright/python:v1.65.3-noble
 
 # Base image provides Python 3.12 (Ubuntu 24.04) + Playwright Chromium
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -27,7 +27,8 @@ COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
 # Install CPU-only PyTorch wheel first (keeps image compact) + JobHunter with Laya ML extra
 RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch && \
-    pip install --no-cache-dir -e ".[ml]"
+    pip install --no-cache-dir -e ".[ml]" && \
+    playwright install chromium
 
 EXPOSE 8765
 
