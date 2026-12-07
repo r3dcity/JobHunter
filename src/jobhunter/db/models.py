@@ -175,3 +175,20 @@ class SystemState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class FitTrainingSample(Base):
+    """Stores Stage-1 features, Laya System-1 outputs, and teacher/outcome labels for calibration."""
+
+    __tablename__ = "fit_training_samples"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    linkedin_job_id: Mapped[str] = mapped_column(String(64), index=True)
+    company: Mapped[str] = mapped_column(String(256), default="")
+    role_title: Mapped[str] = mapped_column(String(256), default="")
+    source: Mapped[str] = mapped_column(String(64), default="hybrid_laya")
+    final_score: Mapped[int] = mapped_column(Integer, default=0)
+    teacher_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stage1_features_json: Mapped[str] = mapped_column(Text, default="{}")
+    laya_raw_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

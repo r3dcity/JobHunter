@@ -68,6 +68,7 @@ class CandidateKB(BaseModel):
     personal: CandidatePersonal = Field(default_factory=CandidatePersonal)
     work_authorization: CandidateWorkAuth = Field(default_factory=CandidateWorkAuth)
     preferences: CandidatePreferences = Field(default_factory=CandidatePreferences)
+    spoken_languages: list[str] = Field(default_factory=lambda: ["English"])
     approved_skills: list[str] = Field(default_factory=list)
     standard_answers: dict[str, str] = Field(default_factory=dict)
 
@@ -129,6 +130,13 @@ class Settings(BaseSettings):
     dashboard_enabled: bool = True
     dashboard_host: str = "0.0.0.0"
     dashboard_port: int = 8765
+
+    # ML Fit Engine & Laya (Convai Innovations)
+    fit_engine: str = "hybrid_laya"
+    laya_model: str = "multilingual"
+    laya_device: str = "cpu"
+    laya_gmail_enabled: bool = True
+    laya_escalate_to_gemini: bool = True
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

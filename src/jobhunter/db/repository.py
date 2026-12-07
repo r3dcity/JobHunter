@@ -12,6 +12,7 @@ from jobhunter.db.models import (
     ApplicationStatus,
     Base,
     EmailEvent,
+    FitTrainingSample,
     MasterCVState,
     SentAlert,
     SystemState,
@@ -313,3 +314,39 @@ class Repository:
             else:
                 row.value = value
             db.commit()
+
+    # --- ML Fit Training & Calibration Samples ---
+
+    def record_fit_training_sample(
+        self,
+        *,
+        linkedin_job_id: str,
+        company: str,
+        role_title: str,
+        source: str,
+        final_score: int,
+        teacher_score: int | None = None,
+        stage1_features_json: str = "{}",
+        laya_raw_json: str = "{}",
+    ) -> FitTrainingSample:
+        with self.session() as db:
+            row = FitTrainingSample(
+                linkedin_job_id=linkedin_job_id,
+                company=company,
+                role_title=role_title,
+                source=source,
+                final_score=final_score,
+                teacher_score=teacher_score,
+                stage1_features_json=stage1_features_json,
+                laya_raw_json=laya_raw_json,
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return row
+
+    def list_fit_training_samples(self) -> list[FitTrainingSample]:
+        with self.session() as db:
+            return list(
+                db.scalars(select(FitTrainingSample).order_by(FitTrainingSample.created_at.desc()))
+            )

@@ -95,17 +95,25 @@ Extract company_guess, role_guess, deadline (if mentioned), and a concise 1-sent
 
 
 class EmailClassifier:
-    """Filters obvious LinkedIn receipts cheaply and classifies job emails with Gemini."""
+    """3-stage email classifier: regex fast-path -> Laya System-1 CPU triage -> Gemini System-2."""
 
-    def __init__(self, llm: StructuredLLM, alert_on_rejection: bool = False) -> None:
+    def __init__(
+        self,
+        llm: StructuredLLM,
+        alert_on_rejection: bool = False,
+        laya_decider: object | None = None,
+        laya_auto_confidence: float = 0.78,
+    ) -> None:
         self.llm = llm
         self.alert_on_rejection = alert_on_rejection
+        self.laya_decider = laya_decider
+        self.laya_auto_confidence = laya_auto_confidence
 
     def classify(self, *, sender: str, subject: str, body_text: str) -> EmailClassification:
         sender_l = sender.lower()
         subject_clean = subject.strip()
 
-        # Fast-path 1: LinkedIn automated application confirmation receipt (zero LLM cost)
+        # Fast-path 1: LinkedIn automated application confirmation receipt (zero compute)
         if "linkedin.com" in sender_l:
             match = LINKEDIN_RECEIPT_RE.search(subject_clean)
             if match:
@@ -126,12 +134,48 @@ class EmailClassifier:
                     should_alert=False,
                 )
 
-        # Stage 2: Gemini structured classification
+        is_ats_sender = any(d in sender_l for d in KNOWN_ATS_DOMAINS)
+
+        # Fast-path 2: Laya System-1 local CPU triage ($0 API cost for Irrelevant / Auto-Receipt / Rejected)
+        if self.laya_decider is not None and hasattr(self.laya_decider, "classify_email"):
+            laya_res = self.laya_decider.classify_email(
+                {
+                    "sender": sender,
+                    "subject": subject_clean,
+                    "body_excerpt": body_text[:2500],
+                    "is_known_ats_sender": is_ats_sender,
+                }
+            )
+            if getattr(laya_res, "available", False):
+                cat_map = {c.value.lower(): c for c in EmailCategory}
+                matched_cat = cat_map.get(str(laya_res.category).strip().lower())
+                confident = (
+                    getattr(laya_res, "route", "review") == "auto"
+                    or float(getattr(laya_res, "confidence", 0.0)) >= self.laya_auto_confidence
+                )
+                # Handle confident low-priority categories locally with 0 Gemini tokens;
+                # escalate high-priority replies (Interview/Assessment/Offer/Action Required)
+                # or uncertain emails to Gemini to extract exact deadlines & crisp summaries.
+                if (
+                    matched_cat is not None
+                    and confident
+                    and matched_cat not in HIGH_PRIORITY_CATEGORIES
+                ):
+                    should_alert = (
+                        self.alert_on_rejection if matched_cat == EmailCategory.REJECTED else False
+                    )
+                    return EmailClassification(
+                        category=matched_cat,
+                        summary=f"[Laya {laya_res.confidence:.0%}] {subject_clean[:120]}",
+                        should_alert=should_alert,
+                    )
+
+        # Stage 3: Gemini System-2 structured classification + deadline/summary extraction
         payload = {
             "sender": sender,
             "subject": subject_clean,
             "body_excerpt": body_text[:4000],
-            "is_known_ats_sender": any(d in sender_l for d in KNOWN_ATS_DOMAINS),
+            "is_known_ats_sender": is_ats_sender,
         }
         result = self.llm.generate_json(
             system_instruction=CLASSIFIER_SYSTEM_PROMPT,

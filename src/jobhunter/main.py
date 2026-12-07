@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -26,6 +27,9 @@ from jobhunter.cv.tailor import CVTailorService, prepare_master_cv_file
 from jobhunter.dashboard import DashboardLogHandler, dashboard_state, start_dashboard_background
 from jobhunter.db.models import ApplicationStatus
 from jobhunter.db.repository import Repository
+from jobhunter.fit.calibrator import calibrate_from_repository
+from jobhunter.fit.engine import HybridFitEngine
+from jobhunter.fit.laya_decider import LayaDecider
 from jobhunter.gmail.classifier import EmailClassifier
 from jobhunter.gmail.email_alerter import EmailAlerter
 from jobhunter.gmail.watcher import GmailWatcher
@@ -44,6 +48,20 @@ app = typer.Typer(help="JobHunter automated LinkedIn & ATS job application engin
 console = Console()
 _apply_lock = threading.Lock()
 _gmail_lock = threading.Lock()
+_laya_lock = threading.Lock()
+_laya_singleton: LayaDecider | None = None
+
+
+def _get_laya_decider(settings: Settings) -> LayaDecider:
+    global _laya_singleton
+    with _laya_lock:
+        if _laya_singleton is None:
+            _laya_singleton = LayaDecider(
+                model_name=settings.laya_model,
+                device=settings.laya_device,
+                calibration_path=settings.data_dir / "fit_calibration.json",
+            )
+        return _laya_singleton
 
 
 def _configure_logging(verbose: bool = False) -> None:
@@ -141,7 +159,12 @@ def _poll_gmail_once(settings: Settings) -> int:
             model=settings.gemini_model,
             thinking_level=settings.gemini_thinking_level,
         )
-        classifier = EmailClassifier(llm=llm, alert_on_rejection=settings.alert_on_rejection)
+        laya_decider = _get_laya_decider(settings) if settings.laya_gmail_enabled else None
+        classifier = EmailClassifier(
+            llm=llm,
+            alert_on_rejection=settings.alert_on_rejection,
+            laya_decider=laya_decider,
+        )
         alerter = EmailAlerter(
             gmail_service=gmail,
             repo=repo,
@@ -206,6 +229,20 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
             llm=llm,
             candidate_kb=kb,
             output_dir=settings.data_dir / "tailored_cvs",
+        )
+        laya_for_fit = (
+            _get_laya_decider(settings) if settings.fit_engine != "gemini" else None
+        )
+        fit_engine = HybridFitEngine(
+            candidate_kb=kb,
+            laya_decider=laya_for_fit,
+            gemini_scorer=lambda c, r, jd, cv: (
+                (res := tailor_svc.score_for_job(company=c, role_title=r, job_description=jd, cv_text=cv)).fit_score,
+                res.fit_reasoning,
+            ),
+            mode=settings.fit_engine,
+            escalate_to_gemini=settings.laya_escalate_to_gemini,
+            calibration_path=settings.data_dir / "fit_calibration.json",
         )
         uploader = TailoredCVUploader(drive, settings.google_tailored_cv_folder_id)
         alerter = EmailAlerter(
@@ -336,17 +373,80 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
 
                         min_score = settings.min_fit_score
 
+                        # ML Fit Evaluation (Stage 1 Constraints + Laya CPU + optional System-2 Cascade)
+                        if min_score > 0 or settings.fit_engine != "gemini":
+                            dashboard_state.set_phase(
+                                "ML Fit Scoring",
+                                f"Evaluating {job.company} via {settings.fit_engine} (Laya CPU)",
+                                job=job_meta,
+                            )
+                            fit_decision = await asyncio.to_thread(
+                                fit_engine.score_job,
+                                company=job.company,
+                                role_title=job.role_title,
+                                job_description=job.job_description,
+                                cv_text=parsed_cv.full_text,
+                            )
+                            fit_score = fit_decision.fit_score
+                            fit_reasoning = fit_decision.reasoning
+                            job_meta["fit_score"] = fit_score
+
+                            laya_dump = (
+                                {
+                                    "available": fit_decision.laya.available,
+                                    "apply_prob": fit_decision.laya.apply_prob,
+                                    "stack_score_norm": fit_decision.laya.stack_score_norm,
+                                    "no_hard_blocker_prob": fit_decision.laya.no_hard_blocker_prob,
+                                    "seniority_choice": fit_decision.laya.seniority_choice,
+                                    "route": fit_decision.laya.route,
+                                }
+                                if fit_decision.laya is not None
+                                else {}
+                            )
+                            repo.record_fit_training_sample(
+                                linkedin_job_id=job.linkedin_job_id,
+                                company=job.company,
+                                role_title=job.role_title,
+                                source=fit_decision.source,
+                                final_score=fit_score,
+                                teacher_score=fit_decision.teacher_score,
+                                stage1_features_json=json.dumps(fit_decision.stage1.to_feature_dict()),
+                                laya_raw_json=json.dumps(laya_dump),
+                            )
+
+                            if not fit_decision.eligible or (min_score > 0 and fit_score < min_score):
+                                logging.info(
+                                    "Skipping %s — %s: score=%d (min=%d, source=%s) — %s",
+                                    job.company,
+                                    job.role_title,
+                                    fit_score,
+                                    min_score,
+                                    fit_decision.source,
+                                    fit_reasoning,
+                                )
+                                repo.update_application(
+                                    app_record.application_id,
+                                    fit_score=fit_score,
+                                    fit_reasoning=fit_reasoning,
+                                    status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                                )
+                                continue
+                        else:
+                            fit_score = 100
+                            fit_reasoning = "Direct mode (MIN_FIT_SCORE=0)"
+                            job_meta["fit_score"] = fit_score
+
                         if settings.adapt_cv:
                             dashboard_state.set_phase(
                                 "Tailoring CV",
-                                f"Scoring fit & adapting CV keywords for {job.company}",
+                                f"Adapting CV keywords for {job.company} (Fit {fit_score}/100)",
                                 job=job_meta,
                             )
                             logging.info(
-                                "Scoring & adapting CV keywords for %s — %s (%s)...",
+                                "Adapting CV keywords for %s — %s (fit_score=%d)...",
                                 job.company,
                                 job.role_title,
-                                job.linkedin_job_id,
+                                fit_score,
                             )
                             artifact = await asyncio.to_thread(
                                 tailor_svc.tailor_for_job,
@@ -358,26 +458,6 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                                 render_pdf=True,
                                 parsed_cv=parsed_cv,
                             )
-                            fit_score = artifact.fit_score
-                            fit_reasoning = artifact.fit_reasoning
-                            job_meta["fit_score"] = fit_score
-
-                            if fit_score < min_score:
-                                logging.info(
-                                    "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
-                                    job.company,
-                                    job.role_title,
-                                    fit_score,
-                                    min_score,
-                                    fit_reasoning,
-                                )
-                                repo.update_application(
-                                    app_record.application_id,
-                                    fit_score=fit_score,
-                                    fit_reasoning=fit_reasoning,
-                                    status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                                )
-                                continue
 
                             assert artifact.pdf_path is not None
                             cv_file_for_apply = artifact.pdf_path
@@ -428,43 +508,6 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                             assert master_cv_apply_path is not None
                             cv_file_for_apply = master_cv_apply_path
                             cv_drive_url = master_cv_drive_url
-
-                            if min_score > 0:
-                                dashboard_state.set_phase(
-                                    "Scoring Fit",
-                                    f"Evaluating fit score against Master CV for {job.company}",
-                                    job=job_meta,
-                                )
-                                score_res = await asyncio.to_thread(
-                                    tailor_svc.score_for_job,
-                                    company=job.company,
-                                    role_title=job.role_title,
-                                    job_description=job.job_description,
-                                    cv_text=parsed_cv.full_text,
-                                )
-                                fit_score = score_res.fit_score
-                                fit_reasoning = score_res.fit_reasoning
-                                job_meta["fit_score"] = fit_score
-                                if fit_score < min_score:
-                                    logging.info(
-                                        "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
-                                        job.company,
-                                        job.role_title,
-                                        fit_score,
-                                        min_score,
-                                        fit_reasoning,
-                                    )
-                                    repo.update_application(
-                                        app_record.application_id,
-                                        fit_score=fit_score,
-                                        fit_reasoning=fit_reasoning,
-                                        status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                                    )
-                                    continue
-                            else:
-                                fit_score = 100
-                                fit_reasoning = "Direct Master CV mode (MIN_FIT_SCORE=0, ADAPT_CV=false)"
-                                job_meta["fit_score"] = fit_score
 
                             dashboard_state.set_phase(
                                 f"Applying ({platform_label})",
@@ -718,6 +761,25 @@ def run_dashboard_only(
     if port is not None:
         settings.dashboard_port = port
     _start_supervised_runtime(settings, start_scheduler=False)
+
+
+@app.command("calibrate-fit")
+def calibrate_fit() -> None:
+    """Fit Laya temperature scaling & ensemble weights from recorded teacher labels and Gmail outcomes."""
+    _configure_logging()
+    settings = Settings()
+    settings.ensure_dirs()
+    repo = Repository(settings.database_url)
+    summary = calibrate_from_repository(
+        repo=repo,
+        output_path=settings.data_dir / "fit_calibration.json",
+    )
+    console.print(
+        f"[green]Calibration complete[/green] ({summary.sample_count} samples, "
+        f"{summary.positive_count} positive) -> saved to {summary.output_path}\n"
+        f"  Laya temperatures: {summary.laya_temperatures}\n"
+        f"  Ensemble weights:  {summary.ensemble_weights}"
+    )
 
 
 @app.command("run-daemon")

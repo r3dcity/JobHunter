@@ -31,6 +31,11 @@ preferences:
   remote_preferred: true
   total_years_experience: 5
 
+# Spoken languages used by the ML Fit Engine to veto jobs requiring other mandatory languages
+spoken_languages:
+  - "English"
+  - "Romanian"
+
 # Verified skills allowed during CV tailoring (prevents LLM hallucination)
 approved_skills:
   - "Python"
