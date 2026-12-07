@@ -31,13 +31,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-<<<<<<< Updated upstream
 ml = [
     "laya>=0.4.0",
-=======
+]
 jobspy = [
     "python-jobspy>=1.1.75",
->>>>>>> Stashed changes
 ]
 dev = [
     "pytest>=8.3.0",

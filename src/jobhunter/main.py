@@ -228,7 +228,6 @@ async def _run_apply_cycle(
     search_cfg = load_search_config(settings.search_profiles_path)
     kb = load_candidate_kb(settings.candidate_kb_path)
 
-<<<<<<< Updated upstream
     dashboard_state.configure(
         dry_run=dry_run,
         adapt_cv=settings.adapt_cv,
@@ -238,8 +237,12 @@ async def _run_apply_cycle(
         gmail_interval_minutes=settings.gmail_poll_interval_minutes,
         sheet_id=settings.google_sheet_id,
     )
-    dashboard_state.set_phase("Syncing Master CV", "Checking Google Drive for Master CV updates...", clear_job=True)
-=======
+    dashboard_state.set_phase(
+        "Syncing Master CV",
+        "Checking Google Drive for Master CV updates...",
+        clear_job=True,
+    )
+
     dev_yoe = settings.effective_years_experience(kb)
     max_over_yoe = settings.effective_max_over_years()
     max_under_yoe = settings.effective_max_under_years()
@@ -284,57 +287,6 @@ async def _run_apply_cycle(
         telemetry.clear_countdown()
         _emit("Starting apply cycle & syncing Master CV", phase="syncing_cv")
 
-    drive, _, gmail, tracker = _build_google_clients(settings, repo)
-    fetcher = MasterCVFetcher(drive, repo, settings.data_dir / "master_cv")
-    master_cv = fetcher.sync_master_cv(settings.google_master_cv_file_id)
-    parsed_cv = parse_docx_cv(master_cv.local_path)
-
-    llm = GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-        thinking_level=settings.gemini_thinking_level,
-    )
-    tailor_svc = CVTailorService(
-        llm=llm,
-        candidate_kb=kb,
-        output_dir=settings.data_dir / "tailored_cvs",
-        dev_yoe=dev_yoe,
-        experience_max_over=max_over_yoe,
-        experience_max_under=max_under_yoe,
-        experience_allow_unspecified=settings.experience_allow_unspecified,
-    )
-    uploader = TailoredCVUploader(drive, settings.google_tailored_cv_folder_id)
-    alerter = EmailAlerter(
-        gmail_service=gmail,
-        repo=repo,
-        email_to=settings.alert_email_to,
-        email_from=settings.alert_email_from,
-        sheet_id=settings.google_sheet_id,
-    )
-    rate_limiter = RateLimiter(
-        daily_cap=settings.daily_application_cap,
-        min_action_delay_sec=settings.min_action_delay_sec,
-        max_action_delay_sec=settings.max_action_delay_sec,
-        min_between_apps_sec=settings.min_between_apps_sec,
-        max_between_apps_sec=settings.max_between_apps_sec,
-    )
-    adaptive_agent = AdaptiveDOMFormAgent(
-        llm=llm,
-        candidate_kb=kb,
-        rate_limiter=rate_limiter,
-        screenshot_dir=settings.data_dir / "screenshots",
-        vision_fallback_enabled=settings.vision_fallback_enabled,
-        max_vision_calls=settings.max_vision_calls_per_app,
-        repo=repo,
-    )
-    ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
-    app_executor = UniversalApplicationExecutor(
-        adaptive_agent=adaptive_agent,
-        ats_router=ats_router,
-        rate_limiter=rate_limiter,
-    )
->>>>>>> Stashed changes
-
     try:
         drive, _, gmail, tracker = _build_google_clients(settings, repo)
         fetcher = MasterCVFetcher(drive, repo, settings.data_dir / "master_cv")
@@ -350,6 +302,10 @@ async def _run_apply_cycle(
             llm=llm,
             candidate_kb=kb,
             output_dir=settings.data_dir / "tailored_cvs",
+            dev_yoe=dev_yoe,
+            experience_max_over=max_over_yoe,
+            experience_max_under=max_under_yoe,
+            experience_allow_unspecified=settings.experience_allow_unspecified,
         )
         laya_for_fit = (
             _get_laya_decider(settings) if settings.fit_engine != "gemini" else None
@@ -358,7 +314,11 @@ async def _run_apply_cycle(
             candidate_kb=kb,
             laya_decider=laya_for_fit,
             gemini_scorer=lambda c, r, jd, cv: (
-                (res := tailor_svc.score_for_job(company=c, role_title=r, job_description=jd, cv_text=cv)).fit_score,
+                (
+                    res := tailor_svc.score_for_job(
+                        company=c, role_title=r, job_description=jd, cv_text=cv
+                    )
+                ).fit_score,
                 res.fit_reasoning,
             ),
             mode=settings.fit_engine,
@@ -385,10 +345,17 @@ async def _run_apply_cycle(
             candidate_kb=kb,
             rate_limiter=rate_limiter,
             screenshot_dir=settings.data_dir / "screenshots",
+            vision_fallback_enabled=settings.vision_fallback_enabled,
+            max_vision_calls=settings.max_vision_calls_per_app,
+            repo=repo,
         )
         ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
+        app_executor = UniversalApplicationExecutor(
+            adaptive_agent=adaptive_agent,
+            ats_router=ats_router,
+            rate_limiter=rate_limiter,
+        )
 
-<<<<<<< Updated upstream
         master_cv_apply_path: Path | None = None
         master_cv_drive_url = (
             f"https://drive.google.com/file/d/{settings.google_master_cv_file_id}/view"
@@ -403,69 +370,69 @@ async def _run_apply_cycle(
                 "ADAPT_CV=false -> Applying directly with Master CV (%s)",
                 master_cv_apply_path.name,
             )
-=======
-    applied_count = 0
-    if telemetry is not None:
-        telemetry.set_phase("searching", "Launching multi-source browser session", is_running=True)
-    async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
-        search_page = await mgr.new_page()
-        linkedin_authenticated = False
-        if "linkedin" in global_sources:
-            linkedin_authenticated = await mgr.verify_linkedin_logged_in(search_page)
-            if not linkedin_authenticated:
-                logging.warning(
-                    "LinkedIn session not authenticated — skipping LinkedIn source for this cycle "
-                    "(run `jobhunter login-linkedin` to enable LinkedIn)."
-                )
-                if telemetry is not None:
-                    _emit(
-                        "LinkedIn not logged in; continuing with non-LinkedIn sources",
-                        level="warning",
-                        phase="searching",
-                    )
-
-        orchestrator = MultiSourceOrchestrator(
-            http_scrapers=[
-                DirectATSScraper(
-                    configured_slugs=search_cfg.ats_company_slugs,
-                    repo=repo,
-                ),
-                DevJobScraper(),
-                NoFluffJobsScraper(),
-                JustJoinItScraper(),
-                RemoteOKScraper(),
-                WeWorkRemotelyScraper(),
-                JobSpyBoardScraper(site_name="indeed"),
-                JobSpyBoardScraper(site_name="glassdoor"),
-                EJobsScraper(browser_context=search_page.context),
-                BestJobsScraper(browser_context=search_page.context),
-            ],
-            browser_scrapers=[
-                *(
-                    [
-                        LinkedInJobScraper(
-                            page=search_page,
-                            rate_limiter=rate_limiter,
-                            screenshot_dir=settings.data_dir / "screenshots",
-                        )
-                    ]
-                    if linkedin_authenticated
-                    else []
-                ),
-                WellfoundScraper(browser_context=search_page.context),
-            ],
-        )
->>>>>>> Stashed changes
 
         applied_count = 0
-        async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
-            search_page = await mgr.new_page()
-            dashboard_state.set_phase("Verifying Session", "Checking LinkedIn authentication...")
-            if not await mgr.verify_linkedin_logged_in(search_page):
-                console.print("[red]LinkedIn not logged in. Run `jobhunter login-linkedin` first.[/red]")
-                return 0
+        if telemetry is not None:
+            telemetry.set_phase(
+                "searching",
+                "Launching multi-source browser session",
+                is_running=True,
+            )
 
-<<<<<<< Updated upstream
+        async with BrowserSessionManager(
+            settings.browser_user_data_dir, headless=settings.headless
+        ) as mgr:
+            search_page = await mgr.new_page()
+            linkedin_authenticated = False
+            if "linkedin" in global_sources:
+                dashboard_state.set_phase(
+                    "Verifying Session", "Checking LinkedIn authentication..."
+                )
+                linkedin_authenticated = await mgr.verify_linkedin_logged_in(search_page)
+                if not linkedin_authenticated:
+                    logging.warning(
+                        "LinkedIn session not authenticated — skipping LinkedIn source for this cycle "
+                        "(run `jobhunter login-linkedin` to enable LinkedIn)."
+                    )
+                    if telemetry is not None:
+                        _emit(
+                            "LinkedIn not logged in; continuing with non-LinkedIn sources",
+                            level="warning",
+                            phase="searching",
+                        )
+
+            orchestrator = MultiSourceOrchestrator(
+                http_scrapers=[
+                    DirectATSScraper(
+                        configured_slugs=search_cfg.ats_company_slugs,
+                        repo=repo,
+                    ),
+                    DevJobScraper(),
+                    NoFluffJobsScraper(),
+                    JustJoinItScraper(),
+                    RemoteOKScraper(),
+                    WeWorkRemotelyScraper(),
+                    JobSpyBoardScraper(site_name="indeed"),
+                    JobSpyBoardScraper(site_name="glassdoor"),
+                    EJobsScraper(browser_context=search_page.context),
+                    BestJobsScraper(browser_context=search_page.context),
+                ],
+                browser_scrapers=[
+                    *(
+                        [
+                            LinkedInJobScraper(
+                                page=search_page,
+                                rate_limiter=rate_limiter,
+                                screenshot_dir=settings.data_dir / "screenshots",
+                            )
+                        ]
+                        if linkedin_authenticated
+                        else []
+                    ),
+                    WellfoundScraper(browser_context=search_page.context),
+                ],
+            )
+
             retryable_statuses = {
                 ApplicationStatus.DISCOVERED,
                 ApplicationStatus.TAILORING_CV,
@@ -476,62 +443,6 @@ async def _run_apply_cycle(
             for profile in search_cfg.profiles:
                 if not profile.enabled:
                     continue
-=======
-        for profile in search_cfg.profiles:
-            if not profile.enabled:
-                continue
-            if not rate_limiter.can_apply(repo.count_applications_today()):
-                if telemetry is not None:
-                    telemetry.set_phase(
-                        "cap_reached",
-                        f"Daily cap reached ({settings.daily_application_cap}/{settings.daily_application_cap})",
-                        is_running=False,
-                        clear_job=True,
-                    )
-                    _emit("Daily application cap reached", level="warning", phase="cap_reached")
-                return applied_count
-
-            profile_sources = set(
-                [s.strip().lower() for s in profile.sources if s.strip()]
-                if profile.sources and not sources_override
-                else global_sources
-            )
-            if not linkedin_authenticated:
-                profile_sources.discard("linkedin")
-
-            if telemetry is not None:
-                telemetry.set_phase(
-                    "searching",
-                    f"Searching {', '.join(sorted(profile_sources))} for '{profile.name}' ({profile.keywords})",
-                    is_running=True,
-                    current_profile=profile.name,
-                    clear_job=True,
-                )
-                _emit(f"Scanning profile '{profile.name}' across {len(profile_sources)} source(s)", phase="searching")
-
-            existing_apps = repo.list_applications()
-            known_ids = {
-                a.linkedin_job_id
-                for a in existing_apps
-                if a.status not in retryable_statuses
-            } | {
-                a.source_job_id
-                for a in existing_apps
-                if a.source_job_id and a.status not in retryable_statuses
-            }
-            existing_fingerprints = {
-                a.dedup_fingerprint
-                for a in existing_apps
-                if a.dedup_fingerprint and a.status not in retryable_statuses
-            }
-
-            async for job in orchestrator.iter_profile_jobs(
-                profile,
-                enabled_sources=profile_sources,
-                skip_ids=known_ids,
-                existing_fingerprints=existing_fingerprints,
-            ):
->>>>>>> Stashed changes
                 if not rate_limiter.can_apply(repo.count_applications_today()):
                     if telemetry is not None:
                         telemetry.set_phase(
@@ -540,158 +451,205 @@ async def _run_apply_cycle(
                             is_running=False,
                             clear_job=True,
                         )
-                        _emit("Daily application cap reached", level="warning", phase="cap_reached")
+                        _emit(
+                            "Daily application cap reached",
+                            level="warning",
+                            phase="cap_reached",
+                        )
                     return applied_count
 
-<<<<<<< Updated upstream
+                profile_sources = set(
+                    [s.strip().lower() for s in profile.sources if s.strip()]
+                    if profile.sources and not sources_override
+                    else global_sources
+                )
+                if not linkedin_authenticated:
+                    profile_sources.discard("linkedin")
+
                 dashboard_state.set_phase(
-                    "Scraping LinkedIn",
-                    f"Scanning listings for profile '{profile.name}' ({profile.keywords})",
+                    "Scraping Jobs",
+                    f"Scanning {', '.join(sorted(profile_sources))} for '{profile.name}' ({profile.keywords})",
                     profile=profile.name,
                     clear_job=True,
                 )
+                if telemetry is not None:
+                    telemetry.set_phase(
+                        "searching",
+                        f"Searching {', '.join(sorted(profile_sources))} for '{profile.name}' ({profile.keywords})",
+                        is_running=True,
+                        current_profile=profile.name,
+                        clear_job=True,
+                    )
+                    _emit(
+                        f"Scanning profile '{profile.name}' across {len(profile_sources)} source(s)",
+                        phase="searching",
+                    )
 
+                existing_apps = repo.list_applications()
                 known_ids = {
                     a.linkedin_job_id
-                    for a in repo.list_applications()
+                    for a in existing_apps
                     if a.status not in retryable_statuses
+                } | {
+                    a.source_job_id
+                    for a in existing_apps
+                    if a.source_job_id and a.status not in retryable_statuses
                 }
-                async for job in iter_profile_jobs(
-                    search_page,
+                existing_fingerprints = {
+                    a.dedup_fingerprint
+                    for a in existing_apps
+                    if a.dedup_fingerprint and a.status not in retryable_statuses
+                }
+
+                async for job in orchestrator.iter_profile_jobs(
                     profile,
-                    rate_limiter,
-                    screenshot_dir=settings.data_dir / "screenshots",
-                    skip_job_ids=known_ids,
+                    enabled_sources=profile_sources,
+                    skip_ids=known_ids,
+                    existing_fingerprints=existing_fingerprints,
                 ):
                     if not rate_limiter.can_apply(repo.count_applications_today()):
+                        if telemetry is not None:
+                            telemetry.set_phase(
+                                "cap_reached",
+                                f"Daily cap reached ({settings.daily_application_cap}/{settings.daily_application_cap})",
+                                is_running=False,
+                                clear_job=True,
+                            )
+                            _emit(
+                                "Daily application cap reached",
+                                level="warning",
+                                phase="cap_reached",
+                            )
                         return applied_count
 
-                    existing_app = repo.get_application_by_linkedin_id(job.linkedin_job_id)
+                    existing_app = repo.find_duplicate_application(
+                        source=job.source,
+                        source_job_id=job.source_job_id,
+                        dedup_fingerprint=job.dedup_fingerprint,
+                    )
                     if existing_app is not None and existing_app.status not in retryable_statuses:
-                        logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
+                        logging.info(
+                            "Skipping %s — %s (%s): already processed via %s.",
+                            job.company,
+                            job.role_title,
+                            job.source,
+                            existing_app.source,
+                        )
                         continue
 
-                    platform_label = "LinkedIn Easy Apply" if job.is_easy_apply else "External ATS"
+                    job_t0 = asyncio.get_running_loop().time()
+                    default_platform = (
+                        "LinkedIn Easy Apply"
+                        if (job.source == "linkedin" and job.is_easy_apply)
+                        else job.source.title()
+                    )
                     job_meta = {
                         "job_id": job.linkedin_job_id,
                         "company": job.company,
                         "role_title": job.role_title,
-                        "platform": platform_label,
+                        "platform": default_platform,
                         "fit_score": 0,
                     }
 
-                    job_t0 = asyncio.get_running_loop().time()
                     try:
-                        ok, reject_reason = passes_static_filters(job, search_cfg.filters)
+                        if telemetry is not None:
+                            from jobhunter.web.schemas import CurrentJobInfo
+
+                            telemetry.set_phase(
+                                "filtering",
+                                f"Evaluating {job.company} — {job.role_title} ({job.source})",
+                                current_job=CurrentJobInfo(
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    location=job.location,
+                                    platform=default_platform,
+                                ),
+                            )
+
+                        ok, reject_reason = passes_static_filters_discovered(
+                            job, search_cfg.filters
+                        )
                         if not ok:
-                            logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
-                            repo.upsert_application(
-=======
-                existing_app = repo.find_duplicate_application(
-                    source=job.source,
-                    source_job_id=job.source_job_id,
-                    dedup_fingerprint=job.dedup_fingerprint,
-                )
-                if existing_app is not None and existing_app.status not in retryable_statuses:
-                    logging.info(
-                        "Skipping %s — %s (%s): already processed via %s.",
-                        job.company,
-                        job.role_title,
-                        job.source,
-                        existing_app.source,
-                    )
-                    continue
-
-                job_t0 = asyncio.get_running_loop().time()
-                default_platform = (
-                    "LinkedIn Easy Apply"
-                    if (job.source == "linkedin" and job.is_easy_apply)
-                    else job.source.title()
-                )
-                try:
-                    if telemetry is not None:
-                        from jobhunter.web.schemas import CurrentJobInfo
-
-                        telemetry.set_phase(
-                            "filtering",
-                            f"Evaluating {job.company} — {job.role_title} ({job.source})",
-                            current_job=CurrentJobInfo(
->>>>>>> Stashed changes
+                            logging.info(
+                                "Skipping %s — %s: %s",
+                                job.company,
+                                job.role_title,
+                                reject_reason,
+                            )
+                            skipped_app = repo.upsert_application(
                                 linkedin_job_id=job.linkedin_job_id,
+                                source=job.source,
+                                source_job_id=job.source_job_id,
                                 company=job.company,
                                 role_title=job.role_title,
                                 location=job.location,
-<<<<<<< Updated upstream
+                                platform=default_platform,
                                 job_url=job.job_url,
+                                external_url=job.apply_url,
                                 job_description=job.job_description,
                                 status=ApplicationStatus.SKIPPED_LOW_MATCH,
                                 fit_reasoning=reject_reason,
                             )
+                            if telemetry is not None:
+                                telemetry.publish_application(skipped_app)
+                                _emit(
+                                    f"Skipped {job.company} — {job.role_title}: {reject_reason}",
+                                    level="warning",
+                                    phase="filtering",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=skipped_app.application_id,
+                                )
+                            continue
+
+                        # Stage-1 zero-token YoE & title seniority pre-filter
+                        stage1_yoe = evaluate_static_experience_filter(
+                            role_title=job.role_title,
+                            job_description=job.job_description,
+                            dev_yoe=dev_yoe,
+                            max_over=max_over_yoe,
+                            max_under=max_under_yoe,
+                            stated_seniority=job.stated_seniority,
+                        )
+                        if not stage1_yoe.allowed:
+                            logging.info(
+                                "Skipping %s — %s (Stage-1 YoE): %s",
+                                job.company,
+                                job.role_title,
+                                stage1_yoe.reason,
+                            )
+                            skipped_yoe = repo.upsert_application(
+                                linkedin_job_id=job.linkedin_job_id,
+                                source=job.source,
+                                source_job_id=job.source_job_id,
+                                company=job.company,
+                                role_title=job.role_title,
+                                location=job.location,
+                                platform=default_platform,
+                                job_url=job.job_url,
+                                external_url=job.apply_url,
+                                job_description=job.job_description,
+                                required_yoe_min=stage1_yoe.req_min_years,
+                                required_yoe_max=stage1_yoe.req_max_years,
+                                status=ApplicationStatus.SKIPPED_EXPERIENCE,
+                                fit_reasoning=stage1_yoe.reason,
+                            )
+                            if telemetry is not None:
+                                telemetry.publish_application(skipped_yoe)
+                                _emit(
+                                    f"Experience mismatch ({job.company} — {job.role_title}): {stage1_yoe.reason}",
+                                    level="warning",
+                                    phase="filtering",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=skipped_yoe.application_id,
+                                )
                             continue
 
                         app_record = repo.upsert_application(
-=======
-                                platform=default_platform,
-                            ),
-                        )
-                    ok, reject_reason = passes_static_filters_discovered(job, search_cfg.filters)
-                    if not ok:
-                        logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
-                        skipped_app = repo.upsert_application(
->>>>>>> Stashed changes
-                            linkedin_job_id=job.linkedin_job_id,
-                            source=job.source,
-                            source_job_id=job.source_job_id,
-                            company=job.company,
-                            role_title=job.role_title,
-                            location=job.location,
-<<<<<<< Updated upstream
-                            platform=platform_label,
-=======
-                            platform=default_platform,
->>>>>>> Stashed changes
-                            job_url=job.job_url,
-                            external_url=job.apply_url,
-                            job_description=job.job_description,
-<<<<<<< Updated upstream
-                            status=(
-                                ApplicationStatus.TAILORING_CV
-                                if settings.adapt_cv
-                                else ApplicationStatus.APPLYING
-=======
-                            status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                            fit_reasoning=reject_reason,
-                        )
-                        if telemetry is not None:
-                            telemetry.publish_application(skipped_app)
-                            _emit(
-                                f"Skipped {job.company} — {job.role_title}: {reject_reason}",
-                                level="warning",
-                                phase="filtering",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=skipped_app.application_id,
-                            )
-                        continue
-
-                    # Stage-1 zero-token YoE & title seniority pre-filter
-                    stage1_yoe = evaluate_static_experience_filter(
-                        role_title=job.role_title,
-                        job_description=job.job_description,
-                        dev_yoe=dev_yoe,
-                        max_over=max_over_yoe,
-                        max_under=max_under_yoe,
-                        stated_seniority=job.stated_seniority,
-                    )
-                    if not stage1_yoe.allowed:
-                        logging.info(
-                            "Skipping %s — %s (Stage-1 YoE): %s",
-                            job.company,
-                            job.role_title,
-                            stage1_yoe.reason,
-                        )
-                        skipped_yoe = repo.upsert_application(
                             linkedin_job_id=job.linkedin_job_id,
                             source=job.source,
                             source_job_id=job.source_job_id,
@@ -704,180 +662,10 @@ async def _run_apply_cycle(
                             job_description=job.job_description,
                             required_yoe_min=stage1_yoe.req_min_years,
                             required_yoe_max=stage1_yoe.req_max_years,
-                            status=ApplicationStatus.SKIPPED_EXPERIENCE,
-                            fit_reasoning=stage1_yoe.reason,
-                        )
-                        if telemetry is not None:
-                            telemetry.publish_application(skipped_yoe)
-                            _emit(
-                                f"Experience mismatch ({job.company} — {job.role_title}): {stage1_yoe.reason}",
-                                level="warning",
-                                phase="filtering",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=skipped_yoe.application_id,
-                            )
-                        continue
-
-                    app_record = repo.upsert_application(
-                        linkedin_job_id=job.linkedin_job_id,
-                        source=job.source,
-                        source_job_id=job.source_job_id,
-                        company=job.company,
-                        role_title=job.role_title,
-                        location=job.location,
-                        platform=default_platform,
-                        job_url=job.job_url,
-                        external_url=job.apply_url,
-                        job_description=job.job_description,
-                        required_yoe_min=stage1_yoe.req_min_years,
-                        required_yoe_max=stage1_yoe.req_max_years,
-                        status=(
-                            ApplicationStatus.TAILORING_CV
-                            if settings.adapt_cv
-                            else ApplicationStatus.APPLYING
-                        ),
-                    )
-
-                    min_score = settings.min_fit_score
-
-                    if telemetry is not None:
-                        from jobhunter.web.schemas import CurrentJobInfo
-
-                        telemetry.publish_application(app_record)
-                        telemetry.set_phase(
-                            "tailoring_cv" if settings.adapt_cv else "applying",
-                            (
-                                f"Tailoring CV for {job.company} — {job.role_title}"
+                            status=(
+                                ApplicationStatus.TAILORING_CV
                                 if settings.adapt_cv
-                                else f"Preparing application for {job.company} — {job.role_title}"
-                            ),
-                            current_job=CurrentJobInfo(
-                                application_id=app_record.application_id,
-                                linkedin_job_id=job.linkedin_job_id,
-                                company=job.company,
-                                role_title=job.role_title,
-                                location=job.location,
-                                platform=app_record.platform,
-                            ),
-                        )
-
-                    if settings.adapt_cv:
-                        logging.info(
-                            "Scoring & adapting CV keywords for %s — %s (%s)...",
-                            job.company,
-                            job.role_title,
-                            job.linkedin_job_id,
-                        )
-                        artifact = await asyncio.to_thread(
-                            tailor_svc.tailor_for_job,
-                            master_docx_path=master_cv.local_path,
-                            job_id=job.linkedin_job_id,
-                            company=job.company,
-                            role_title=job.role_title,
-                            job_description=job.job_description,
-                            render_pdf=True,
-                            parsed_cv=parsed_cv,
-                        )
-                        fit_score = artifact.fit_score
-                        fit_reasoning = artifact.fit_reasoning
-
-                        if not artifact.experience_allowed:
-                            yoe_skip = repo.update_application(
-                                app_record.application_id,
-                                fit_score=fit_score,
-                                fit_reasoning=artifact.experience_reasoning or fit_reasoning,
-                                required_yoe_min=artifact.required_min_years,
-                                required_yoe_max=artifact.required_max_years,
-                                status=ApplicationStatus.SKIPPED_EXPERIENCE,
-                            )
-                            if telemetry is not None:
-                                telemetry.publish_application(yoe_skip)
-                                _emit(
-                                    f"Experience mismatch ({job.company} — {job.role_title}): {artifact.experience_reasoning}",
-                                    level="warning",
-                                    phase="filtering",
-                                    company=job.company,
-                                    role_title=job.role_title,
-                                    linkedin_job_id=job.linkedin_job_id,
-                                    application_id=app_record.application_id,
-                                )
-                            continue
-
-                        if fit_score < min_score:
-                            logging.info(
-                                "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
-                                job.company,
-                                job.role_title,
-                                fit_score,
-                                min_score,
-                                fit_reasoning,
-                            )
-                            low_match = repo.update_application(
-                                app_record.application_id,
-                                fit_score=fit_score,
-                                fit_reasoning=fit_reasoning,
-                                status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                            )
-                            if telemetry is not None:
-                                telemetry.publish_application(low_match)
-                                _emit(
-                                    f"Skipped low match ({fit_score} < {min_score}) for {job.company} — {job.role_title}",
-                                    level="warning",
-                                    phase="filtering",
-                                    company=job.company,
-                                    role_title=job.role_title,
-                                    linkedin_job_id=job.linkedin_job_id,
-                                    application_id=app_record.application_id,
-                                )
-                            continue
-
-                        assert artifact.pdf_path is not None
-                        cv_file_for_apply = artifact.pdf_path
-                        logging.info(
-                            "Applying to %s — %s (fit_score=%d, dry_run=%s, adapt_cv=True)...",
-                            job.company,
-                            job.role_title,
-                            fit_score,
-                            dry_run,
-                        )
-                        if telemetry is not None:
-                            from jobhunter.web.schemas import CurrentJobInfo
-
-                            telemetry.set_phase(
-                                "applying",
-                                f"Applying to {job.company} — {job.role_title} (fit {fit_score}%)",
-                                current_job=CurrentJobInfo(
-                                    application_id=app_record.application_id,
-                                    linkedin_job_id=job.linkedin_job_id,
-                                    company=job.company,
-                                    role_title=job.role_title,
-                                    location=job.location,
-                                    platform=app_record.platform,
-                                    fit_score=fit_score,
-                                ),
-                            )
-                            _emit(
-                                f"Submitting application to {job.company} — {job.role_title} (fit {fit_score}%)",
-                                phase="applying",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=app_record.application_id,
-                            )
-
-                        upload_task = asyncio.create_task(
-                            asyncio.to_thread(uploader.upload_pdf, cv_file_for_apply)
-                        )
-                        (outcome, ext_url), uploaded = await asyncio.gather(
-                            app_executor.apply(
-                                search_page=search_page,
-                                job=job,
-                                cv_pdf_path=cv_file_for_apply,
-                                cv_summary_text=parsed_cv.full_text,
-                                dry_run=dry_run,
->>>>>>> Stashed changes
+                                else ApplicationStatus.APPLYING
                             ),
                         )
 
@@ -897,7 +685,6 @@ async def _run_apply_cycle(
                                 job_description=job.job_description,
                                 cv_text=parsed_cv.full_text,
                             )
-<<<<<<< Updated upstream
                             fit_score = fit_decision.fit_score
                             fit_reasoning = fit_decision.reasoning
                             job_meta["fit_score"] = fit_score
@@ -921,42 +708,15 @@ async def _run_apply_cycle(
                                 source=fit_decision.source,
                                 final_score=fit_score,
                                 teacher_score=fit_decision.teacher_score,
-                                stage1_features_json=json.dumps(fit_decision.stage1.to_feature_dict()),
+                                stage1_features_json=json.dumps(
+                                    fit_decision.stage1.to_feature_dict()
+                                ),
                                 laya_raw_json=json.dumps(laya_dump),
                             )
 
-                            if not fit_decision.eligible or (min_score > 0 and fit_score < min_score):
-=======
-                            fit_score = score_res.fit_score
-                            fit_reasoning = score_res.fit_reasoning
-                            stage2_yoe = tailor_svc.evaluate_llm_experience(
-                                req_min_years=score_res.required_min_years,
-                                req_max_years=score_res.required_max_years,
-                                inferred_seniority=score_res.inferred_seniority,
-                            )
-                            if not stage2_yoe.allowed:
-                                yoe_skip = repo.update_application(
-                                    app_record.application_id,
-                                    fit_score=fit_score,
-                                    fit_reasoning=stage2_yoe.reason,
-                                    required_yoe_min=stage2_yoe.req_min_years,
-                                    required_yoe_max=stage2_yoe.req_max_years,
-                                    status=ApplicationStatus.SKIPPED_EXPERIENCE,
-                                )
-                                if telemetry is not None:
-                                    telemetry.publish_application(yoe_skip)
-                                    _emit(
-                                        f"Experience mismatch ({job.company} — {job.role_title}): {stage2_yoe.reason}",
-                                        level="warning",
-                                        phase="filtering",
-                                        company=job.company,
-                                        role_title=job.role_title,
-                                        linkedin_job_id=job.linkedin_job_id,
-                                        application_id=app_record.application_id,
-                                    )
-                                continue
-                            if fit_score < min_score:
->>>>>>> Stashed changes
+                            if not fit_decision.eligible or (
+                                min_score > 0 and fit_score < min_score
+                            ):
                                 logging.info(
                                     "Skipping %s — %s: score=%d (min=%d, source=%s) — %s",
                                     job.company,
@@ -989,26 +749,17 @@ async def _run_apply_cycle(
                             fit_reasoning = "Direct mode (MIN_FIT_SCORE=0)"
                             job_meta["fit_score"] = fit_score
 
-<<<<<<< Updated upstream
-                        if settings.adapt_cv:
-                            dashboard_state.set_phase(
-                                "Tailoring CV",
-                                f"Adapting CV keywords for {job.company} (Fit {fit_score}/100)",
-                                job=job_meta,
-=======
-                        logging.info(
-                            "Applying with Master CV to %s — %s (fit_score=%d, dry_run=%s)...",
-                            job.company,
-                            job.role_title,
-                            fit_score,
-                            dry_run,
-                        )
                         if telemetry is not None:
                             from jobhunter.web.schemas import CurrentJobInfo
 
+                            telemetry.publish_application(app_record)
                             telemetry.set_phase(
-                                "applying",
-                                f"Applying to {job.company} — {job.role_title} (fit {fit_score}%)",
+                                "tailoring_cv" if settings.adapt_cv else "applying",
+                                (
+                                    f"Tailoring CV for {job.company} — {job.role_title}"
+                                    if settings.adapt_cv
+                                    else f"Preparing application for {job.company} — {job.role_title}"
+                                ),
                                 current_job=CurrentJobInfo(
                                     application_id=app_record.application_id,
                                     linkedin_job_id=job.linkedin_job_id,
@@ -1019,102 +770,12 @@ async def _run_apply_cycle(
                                     fit_score=fit_score,
                                 ),
                             )
-                            _emit(
-                                f"Submitting application to {job.company} — {job.role_title}",
-                                phase="applying",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=app_record.application_id,
-                            )
-                        outcome, ext_url = await app_executor.apply(
-                            search_page=search_page,
-                            job=job,
-                            cv_pdf_path=cv_file_for_apply,
-                            cv_summary_text=parsed_cv.full_text,
-                            dry_run=dry_run,
-                        )
 
-                    elapsed_s = asyncio.get_running_loop().time() - job_t0
-                    if outcome.success:
-                        new_status = (
-                            ApplicationStatus.DRY_RUN_READY
-                            if outcome.dry_run
-                            else ApplicationStatus.APPLIED
-                        )
-                        updated = repo.update_application(
-                            app_record.application_id,
-                            platform=outcome.platform,
-                            external_url=ext_url,
-                            fit_score=fit_score,
-                            fit_reasoning=fit_reasoning,
-                            tailored_cv_local_path=str(cv_file_for_apply),
-                            tailored_cv_drive_url=cv_drive_url,
-                            status=new_status,
-                            applied_at=datetime.now(timezone.utc),
-                            notes=(
-                                ("Dry-run verified: " + outcome.screenshot_path)
-                                if outcome.dry_run
-                                else ""
-                            ),
-                        )
-                        tracker.sync_application(updated)
-                        applied_count += 1
-                        logging.info(
-                            "Completed %s — %s in %.1fs -> status=%s",
-                            job.company,
-                            job.role_title,
-                            elapsed_s,
-                            new_status.value,
-                        )
-                        if telemetry is not None:
-                            telemetry.publish_application(updated)
-                            _emit(
-                                f"{new_status.value}: {job.company} — {job.role_title} ({elapsed_s:.1f}s)",
-                                level="success",
-                                phase="applying",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=updated.application_id,
-                            )
-                    else:
-                        logging.warning(
-                            "Manual action needed for %s — %s (%.1fs): %s",
-                            job.company,
-                            job.role_title,
-                            elapsed_s,
-                            outcome.blocker_reason,
-                        )
-                        updated = repo.update_application(
-                            app_record.application_id,
-                            platform=outcome.platform,
-                            external_url=ext_url,
-                            fit_score=fit_score,
-                            fit_reasoning=fit_reasoning,
-                            tailored_cv_local_path=str(cv_file_for_apply),
-                            tailored_cv_drive_url=cv_drive_url,
-                            status=ApplicationStatus.ACTION_NEEDED_MANUAL,
-                            notes=outcome.blocker_reason,
-                        )
-                        tracker.sync_application(updated)
-                        if telemetry is not None:
-                            telemetry.publish_application(updated)
-                            _emit(
-                                f"Manual action needed for {job.company} — {job.role_title}: {outcome.blocker_reason}",
-                                level="warning",
-                                phase="applying",
-                                company=job.company,
-                                role_title=job.role_title,
-                                linkedin_job_id=job.linkedin_job_id,
-                                application_id=updated.application_id,
-                            )
-                        if settings.alert_email_to:
-                            alerter.send_manual_apply_packet(
-                                app=updated,
-                                reason=outcome.blocker_reason,
-                                drafted_answers=outcome.drafted_answers,
->>>>>>> Stashed changes
+                        if settings.adapt_cv:
+                            dashboard_state.set_phase(
+                                "Tailoring CV",
+                                f"Adapting CV keywords for {job.company} (Fit {fit_score}/100)",
+                                job=job_meta,
                             )
                             logging.info(
                                 "Adapting CV keywords for %s — %s (fit_score=%d)...",
@@ -1133,10 +794,32 @@ async def _run_apply_cycle(
                                 parsed_cv=parsed_cv,
                             )
 
+                            if not artifact.experience_allowed:
+                                yoe_skip = repo.update_application(
+                                    app_record.application_id,
+                                    fit_score=fit_score,
+                                    fit_reasoning=artifact.experience_reasoning or fit_reasoning,
+                                    required_yoe_min=artifact.required_min_years,
+                                    required_yoe_max=artifact.required_max_years,
+                                    status=ApplicationStatus.SKIPPED_EXPERIENCE,
+                                )
+                                if telemetry is not None:
+                                    telemetry.publish_application(yoe_skip)
+                                    _emit(
+                                        f"Experience mismatch ({job.company} — {job.role_title}): {artifact.experience_reasoning}",
+                                        level="warning",
+                                        phase="filtering",
+                                        company=job.company,
+                                        role_title=job.role_title,
+                                        linkedin_job_id=job.linkedin_job_id,
+                                        application_id=app_record.application_id,
+                                    )
+                                continue
+
                             assert artifact.pdf_path is not None
                             cv_file_for_apply = artifact.pdf_path
                             dashboard_state.set_phase(
-                                f"Applying ({platform_label})",
+                                f"Applying ({default_platform})",
                                 f"Filling application form & uploading tailored CV for {job.company}",
                                 job=job_meta,
                             )
@@ -1147,23 +830,41 @@ async def _run_apply_cycle(
                                 fit_score,
                                 dry_run,
                             )
+                            if telemetry is not None:
+                                from jobhunter.web.schemas import CurrentJobInfo
+
+                                telemetry.set_phase(
+                                    "applying",
+                                    f"Applying to {job.company} — {job.role_title} (fit {fit_score}%)",
+                                    current_job=CurrentJobInfo(
+                                        application_id=app_record.application_id,
+                                        linkedin_job_id=job.linkedin_job_id,
+                                        company=job.company,
+                                        role_title=job.role_title,
+                                        location=job.location,
+                                        platform=app_record.platform,
+                                        fit_score=fit_score,
+                                    ),
+                                )
+                                _emit(
+                                    f"Submitting application to {job.company} — {job.role_title} (fit {fit_score}%)",
+                                    phase="applying",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=app_record.application_id,
+                                )
 
                             upload_task = asyncio.create_task(
                                 asyncio.to_thread(uploader.upload_pdf, cv_file_for_apply)
                             )
                             (outcome, ext_url), uploaded = await asyncio.gather(
-                                apply_to_linkedin_job(
-                                    page=search_page,
-                                    job_url=job.job_url,
-                                    company=job.company,
-                                    role_title=job.role_title,
+                                app_executor.apply(
+                                    search_page=search_page,
+                                    job=job,
                                     cv_pdf_path=cv_file_for_apply,
                                     cv_summary_text=parsed_cv.full_text,
-                                    adaptive_agent=adaptive_agent,
-                                    ats_router=ats_router,
-                                    rate_limiter=rate_limiter,
                                     dry_run=dry_run,
-                                    linkedin_job_id=job.linkedin_job_id,
                                 ),
                                 upload_task,
                             )
@@ -1184,7 +885,7 @@ async def _run_apply_cycle(
                             cv_drive_url = master_cv_drive_url
 
                             dashboard_state.set_phase(
-                                f"Applying ({platform_label})",
+                                f"Applying ({default_platform})",
                                 f"Submitting Master CV application to {job.company}",
                                 job=job_meta,
                             )
@@ -1195,18 +896,36 @@ async def _run_apply_cycle(
                                 fit_score,
                                 dry_run,
                             )
-                            outcome, ext_url = await apply_to_linkedin_job(
-                                page=search_page,
-                                job_url=job.job_url,
-                                company=job.company,
-                                role_title=job.role_title,
+                            if telemetry is not None:
+                                from jobhunter.web.schemas import CurrentJobInfo
+
+                                telemetry.set_phase(
+                                    "applying",
+                                    f"Applying to {job.company} — {job.role_title} (fit {fit_score}%)",
+                                    current_job=CurrentJobInfo(
+                                        application_id=app_record.application_id,
+                                        linkedin_job_id=job.linkedin_job_id,
+                                        company=job.company,
+                                        role_title=job.role_title,
+                                        location=job.location,
+                                        platform=app_record.platform,
+                                        fit_score=fit_score,
+                                    ),
+                                )
+                                _emit(
+                                    f"Submitting application to {job.company} — {job.role_title}",
+                                    phase="applying",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=app_record.application_id,
+                                )
+                            outcome, ext_url = await app_executor.apply(
+                                search_page=search_page,
+                                job=job,
                                 cv_pdf_path=cv_file_for_apply,
                                 cv_summary_text=parsed_cv.full_text,
-                                adaptive_agent=adaptive_agent,
-                                ats_router=ats_router,
-                                rate_limiter=rate_limiter,
                                 dry_run=dry_run,
-                                linkedin_job_id=job.linkedin_job_id,
                             )
 
                         elapsed_s = asyncio.get_running_loop().time() - job_t0
@@ -1241,6 +960,17 @@ async def _run_apply_cycle(
                                 elapsed_s,
                                 new_status.value,
                             )
+                            if telemetry is not None:
+                                telemetry.publish_application(updated)
+                                _emit(
+                                    f"{new_status.value}: {job.company} — {job.role_title} ({elapsed_s:.1f}s)",
+                                    level="success",
+                                    phase="applying",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=updated.application_id,
+                                )
                         else:
                             logging.warning(
                                 "Manual action needed for %s — %s (%.1fs): %s",
@@ -1261,6 +991,17 @@ async def _run_apply_cycle(
                                 notes=outcome.blocker_reason,
                             )
                             tracker.sync_application(updated)
+                            if telemetry is not None:
+                                telemetry.publish_application(updated)
+                                _emit(
+                                    f"Manual action needed for {job.company} — {job.role_title}: {outcome.blocker_reason}",
+                                    level="warning",
+                                    phase="applying",
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                    application_id=updated.application_id,
+                                )
                             if settings.alert_email_to:
                                 alerter.send_manual_apply_packet(
                                     app=updated,
@@ -1275,60 +1016,54 @@ async def _run_apply_cycle(
                             job.role_title,
                             exc,
                         )
+                        if telemetry is not None:
+                            _emit(
+                                f"Error processing {job.company} — {job.role_title}: {exc}",
+                                level="error",
+                                phase="error",
+                                company=job.company,
+                                role_title=job.role_title,
+                                linkedin_job_id=job.linkedin_job_id,
+                            )
                         continue
 
-                    await rate_limiter.between_applications_pause()
+                    def _on_cooldown(delay_sec: float, target_at: datetime) -> None:
+                        if telemetry is not None:
+                            telemetry.set_phase(
+                                "cooling_down",
+                                f"Cooling down {int(round(delay_sec))}s before next application",
+                                clear_job=True,
+                            )
+                            telemetry.set_countdown(
+                                "cooldown",
+                                "Next Application Cooldown",
+                                delay_sec,
+                                target_at=target_at,
+                            )
+
+                    await rate_limiter.between_applications_pause(
+                        on_cooldown=_on_cooldown if telemetry is not None else None
+                    )
+                    logging.info("Cooldown complete; scanning for next job...")
                     dashboard_state.set_phase(
-                        "Scraping LinkedIn",
+                        "Scraping Jobs",
                         f"Continuing scan on profile '{profile.name}'",
                         profile=profile.name,
                         clear_job=True,
                     )
-<<<<<<< Updated upstream
+                    if telemetry is not None:
+                        telemetry.clear_countdown()
+                        telemetry.set_phase(
+                            "searching",
+                            f"Scanning '{profile.name}' for next job...",
+                            clear_job=True,
+                        )
 
         return applied_count
     finally:
-        dashboard_state.set_phase("Idle", "Waiting for next scheduled cycle", clear_job=True)
-=======
-                    if telemetry is not None:
-                        _emit(
-                            f"Error processing {job.company} — {job.role_title}: {exc}",
-                            level="error",
-                            phase="error",
-                            company=job.company,
-                            role_title=job.role_title,
-                            linkedin_job_id=job.linkedin_job_id,
-                        )
-                    continue
-
-                def _on_cooldown(delay_sec: float, target_at: datetime) -> None:
-                    if telemetry is not None:
-                        telemetry.set_phase(
-                            "cooling_down",
-                            f"Cooling down {int(round(delay_sec))}s before next application",
-                            clear_job=True,
-                        )
-                        telemetry.set_countdown(
-                            "cooldown",
-                            "Next Application Cooldown",
-                            delay_sec,
-                            target_at=target_at,
-                        )
-
-                await rate_limiter.between_applications_pause(
-                    on_cooldown=_on_cooldown if telemetry is not None else None
-                )
-                logging.info("Cooldown complete; scanning for next job...")
-                if telemetry is not None:
-                    telemetry.clear_countdown()
-                    telemetry.set_phase(
-                        "searching",
-                        f"Scanning '{profile.name}' for next job...",
-                        clear_job=True,
-                    )
-
-    return applied_count
->>>>>>> Stashed changes
+        dashboard_state.set_phase(
+            "Idle", "Waiting for next scheduled cycle", clear_job=True
+        )
 
 
 @app.command("apply-once")
@@ -1350,8 +1085,10 @@ def apply_once(
     settings = Settings()
     settings.ensure_dirs()
     effective_dry_run = settings.dry_run if dry_run is None else dry_run
-<<<<<<< Updated upstream
-    dashboard_state.configure(mode="apply-once", dry_run=effective_dry_run, adapt_cv=settings.adapt_cv)
+    sources_list = [s.strip().lower() for s in sources.split(",") if s.strip()] or None
+    dashboard_state.configure(
+        mode="apply-once", dry_run=effective_dry_run, adapt_cv=settings.adapt_cv
+    )
 
     server = None
     if settings.dashboard_enabled:
@@ -1362,30 +1099,24 @@ def apply_once(
             port=settings.dashboard_port,
         )
 
-=======
-    sources_list = [s.strip().lower() for s in sources.split(",") if s.strip()] or None
->>>>>>> Stashed changes
     console.print(
         f"[cyan]Starting apply cycle (dry_run={effective_dry_run}, adapt_cv={settings.adapt_cv}, "
         f"sources={sources_list or settings.parsed_enabled_sources})...[/cyan]"
     )
-    count = asyncio.run(
-        _run_apply_cycle(
-            settings,
-            dry_run_override=effective_dry_run,
-            sources_override=sources_list,
-        )
-    )
-<<<<<<< Updated upstream
     try:
-        count = asyncio.run(_run_apply_cycle(settings, dry_run_override=effective_dry_run))
-        console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
+        count = asyncio.run(
+            _run_apply_cycle(
+                settings,
+                dry_run_override=effective_dry_run,
+                sources_override=sources_list,
+            )
+        )
+        console.print(
+            f"[green]Apply cycle finished.[/green] Completed {count} application(s)."
+        )
     finally:
         if server is not None:
             server.stop()
-=======
-    console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
->>>>>>> Stashed changes
 
 
 def _start_supervised_runtime(settings: Settings, *, start_scheduler: bool = True) -> None:

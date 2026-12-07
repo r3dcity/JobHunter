@@ -52,17 +52,13 @@ class RateLimiter:
         """Short natural pause (~0.6-1.3s) between in-modal wizard steps."""
         await asyncio.sleep(random.uniform(0.6, 1.3))
 
-<<<<<<< Updated upstream
-    async def between_applications_pause(self) -> None:
-        from jobhunter.dashboard.state import dashboard_state
-
-=======
     async def between_applications_pause(
         self,
         *,
         on_cooldown: Callable[[float, datetime], None] | None = None,
     ) -> None:
->>>>>>> Stashed changes
+        from jobhunter.dashboard.state import dashboard_state
+
         delay = random.uniform(self.min_between_apps_sec, self.max_between_apps_sec)
         target_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
         if on_cooldown is not None:

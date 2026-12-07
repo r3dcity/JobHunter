@@ -143,7 +143,6 @@ class Settings(BaseSettings):
     gmail_poll_interval_minutes: int = 5
     apply_interval_minutes: int = 30
 
-<<<<<<< Updated upstream
     # Live Web Dashboard
     dashboard_enabled: bool = True
     dashboard_host: str = "0.0.0.0"
@@ -155,7 +154,7 @@ class Settings(BaseSettings):
     laya_device: str = "cpu"
     laya_gmail_enabled: bool = True
     laya_escalate_to_gemini: bool = True
-=======
+
     def effective_years_experience(self, kb: CandidateKB) -> float:
         """Return .env DEVELOPER_YEARS_EXPERIENCE when configured, else candidate_kb value."""
         if self.developer_years_experience is not None:
@@ -179,7 +178,6 @@ class Settings(BaseSettings):
             for s in self.enabled_sources.split(",")
             if s.strip()
         ]
->>>>>>> Stashed changes
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
