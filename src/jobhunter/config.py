@@ -1,0 +1,148 @@
+"""Application settings and YAML configuration loaders."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class SearchProfile(BaseModel):
+    name: str
+    keywords: str
+    location: str = ""
+    remote_only: bool = False
+    easy_apply_only: bool = False
+    posted_within_seconds: int = 86400
+    max_pages: int = 3
+    enabled: bool = True
+
+
+class SearchFilters(BaseModel):
+    min_fit_score: int = 70
+    company_blacklist: list[str] = Field(default_factory=list)
+    title_exclude_keywords: list[str] = Field(default_factory=list)
+    description_exclude_keywords: list[str] = Field(default_factory=list)
+
+
+class SearchConfig(BaseModel):
+    profiles: list[SearchProfile] = Field(default_factory=list)
+    filters: SearchFilters = Field(default_factory=SearchFilters)
+
+
+class CandidatePersonal(BaseModel):
+    first_name: str = ""
+    last_name: str = ""
+    full_name: str = ""
+    email: str = ""
+    phone: str = ""
+    city: str = ""
+    state: str = ""
+    country: str = ""
+    postal_code: str = ""
+    linkedin_url: str = ""
+    github_url: str = ""
+    portfolio_url: str = ""
+
+
+class CandidateWorkAuth(BaseModel):
+    authorized_to_work: bool = True
+    requires_sponsorship: bool = False
+    authorized_countries: list[str] = Field(default_factory=list)
+
+
+class CandidatePreferences(BaseModel):
+    desired_salary_usd: int = 0
+    minimum_salary_usd: int = 0
+    notice_period_days: int = 14
+    earliest_start_date: str = "2 weeks"
+    willing_to_relocate: bool = False
+    remote_preferred: bool = True
+    total_years_experience: int = 0
+
+
+class CandidateKB(BaseModel):
+    personal: CandidatePersonal = Field(default_factory=CandidatePersonal)
+    work_authorization: CandidateWorkAuth = Field(default_factory=CandidateWorkAuth)
+    preferences: CandidatePreferences = Field(default_factory=CandidatePreferences)
+    approved_skills: list[str] = Field(default_factory=list)
+    standard_answers: dict[str, str] = Field(default_factory=dict)
+
+    def lookup_standard_answer(self, question_text: str) -> str | None:
+        """Return a deterministic answer if any key matches the question substring."""
+        q_lower = question_text.strip().lower()
+        for pattern, answer in self.standard_answers.items():
+            if pattern.lower() in q_lower:
+                return answer
+        return None
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Gemini API
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_thinking_level: str = "minimal"
+
+    # Google Drive / Sheets / Gmail
+    google_credentials_path: Path = Path("secrets/credentials.json")
+    google_token_path: Path = Path("secrets/token.json")
+    google_master_cv_file_id: str = ""
+    google_tailored_cv_folder_id: str = ""
+    google_sheet_id: str = ""
+    google_sheet_tab_name: str = "Applications"
+
+    # Email Alerts
+    alert_email_to: str = ""
+    alert_email_from: str = ""
+    alert_on_rejection: bool = False
+
+    # Application Engine
+    dry_run: bool = True
+    daily_application_cap: int = 15
+    min_fit_score: int = 70
+    min_action_delay_sec: float = 3.0
+    max_action_delay_sec: float = 9.0
+    min_between_apps_sec: int = 90
+    max_between_apps_sec: int = 240
+    browser_user_data_dir: Path = Path("data/browser_profile")
+    headless: bool = False
+
+    # Storage & Scheduler
+    database_url: str = "sqlite:///data/jobhunter.db"
+    data_dir: Path = Path("data")
+    search_profiles_path: Path = Path("config/search_profiles.yaml")
+    candidate_kb_path: Path = Path("config/candidate_kb.yaml")
+    gmail_poll_interval_minutes: int = 5
+    apply_interval_minutes: int = 30
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "master_cv").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "tailored_cvs").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "screenshots").mkdir(parents=True, exist_ok=True)
+        self.browser_user_data_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def load_search_config(path: Path) -> SearchConfig:
+    return SearchConfig.model_validate(_load_yaml(path))
+
+
+def load_candidate_kb(path: Path) -> CandidateKB:
+    return CandidateKB.model_validate(_load_yaml(path))

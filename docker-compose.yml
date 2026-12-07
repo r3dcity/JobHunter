@@ -1,0 +1,10 @@
+services:
+  jobhunter:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config:ro
+      - ./secrets:/app/secrets
+      - ./data:/app/data
+    restart: unless-stopped

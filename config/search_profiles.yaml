@@ -1,0 +1,35 @@
+# Search profiles used by the LinkedIn scraper.
+# Customize keywords, locations, filters, and company exclusions.
+
+profiles:
+  - name: "Backend / Full-Stack Remote"
+    keywords: "Software Engineer Python"
+    location: "United States"
+    remote_only: true
+    easy_apply_only: false          # false = includes both Easy Apply and external ATS jobs
+    posted_within_seconds: 86400    # past 24 hours (86400) or past week (604800)
+    max_pages: 3
+    enabled: true
+
+  - name: "AI / Automation Engineer"
+    keywords: "AI Automation Engineer"
+    location: "European Union"
+    remote_only: true
+    easy_apply_only: false
+    posted_within_seconds: 86400
+    max_pages: 2
+    enabled: true
+
+filters:
+  min_fit_score: 70
+  company_blacklist:
+    - "Current Employer Inc"
+  title_exclude_keywords:
+    - "Intern"
+    - "Director"
+    - "VP"
+    - "Principal"
+    - "Unpaid"
+  description_exclude_keywords:
+    - "TS/SCI"
+    - "Active Security Clearance"

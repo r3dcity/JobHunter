@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & Credentials
+.env
+secrets/
+credentials.json
+token.json
+
+# Runtime Data & Browser Profiles
+data/
+*.db
+*.sqlite3
+*.pdf
+!tests/fixtures/*.pdf

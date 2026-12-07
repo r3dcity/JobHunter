@@ -1,0 +1,62 @@
+# Canonical candidate knowledge base used to answer LinkedIn Easy Apply
+# and external ATS screening forms accurately and consistently.
+
+personal:
+  first_name: "Alex"
+  last_name: "Candidate"
+  full_name: "Alex Candidate"
+  email: "you@gmail.com"
+  phone: "+1-555-0100"
+  city: "San Francisco"
+  state: "CA"
+  country: "United States"
+  postal_code: "94105"
+  linkedin_url: "https://www.linkedin.com/in/your-handle"
+  github_url: "https://github.com/your-handle"
+  portfolio_url: "https://your-portfolio.dev"
+
+work_authorization:
+  authorized_to_work: true
+  requires_sponsorship: false
+  authorized_countries:
+    - "United States"
+    - "European Union"
+
+preferences:
+  desired_salary_usd: 130000
+  minimum_salary_usd: 110000
+  notice_period_days: 14
+  earliest_start_date: "2 weeks"
+  willing_to_relocate: false
+  remote_preferred: true
+  total_years_experience: 5
+
+# Verified skills allowed during CV tailoring (prevents LLM hallucination)
+approved_skills:
+  - "Python"
+  - "TypeScript"
+  - "SQL"
+  - "PostgreSQL"
+  - "FastAPI"
+  - "Docker"
+  - "Playwright"
+  - "AWS"
+  - "Google Cloud"
+  - "REST APIs"
+  - "Git"
+  - "CI/CD"
+
+# Deterministic answers for common screening questions (substring or regex match)
+standard_answers:
+  "how did you hear about": "LinkedIn"
+  "are you legally authorized": "Yes"
+  "will you now or in the future require sponsorship": "No"
+  "commute": "Yes"
+  "background check": "Yes"
+  "18 years of age": "Yes"
+  "notice period": "2 weeks"
+  "pronouns": "Prefer not to say"
+  "gender": "Decline to self-identify"
+  "race": "Decline to self-identify"
+  "veteran": "I am not a protected veteran"
+  "disability": "I do not wish to answer"
