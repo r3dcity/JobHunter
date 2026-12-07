@@ -107,6 +107,7 @@ class Settings(BaseSettings):
 
     # Application Engine
     dry_run: bool = True
+    adapt_cv: bool = True
     daily_application_cap: int = 15
     min_fit_score: int = 70
     min_action_delay_sec: float = 0.9

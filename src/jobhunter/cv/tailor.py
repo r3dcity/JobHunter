@@ -41,6 +41,11 @@ class TailorPlan(BaseModel):
     edits: list[ParagraphEdit] = Field(default_factory=list)
 
 
+class FitScoreOnly(BaseModel):
+    fit_score: int = Field(ge=0, le=100)
+    fit_reasoning: str
+
+
 @dataclass
 class TailoredCVArtifact:
     docx_path: Path
@@ -50,6 +55,11 @@ class TailoredCVArtifact:
     keywords_emphasized: list[str]
     page_count: int
     warnings: list[str]
+
+
+SCORE_ONLY_INSTRUCTION = """You are a technical recruiter scoring how well a candidate's CV matches a Job Description (0-100).
+Return JSON with `fit_score` (0-100) and a concise 1-sentence `fit_reasoning`.
+"""
 
 
 SYSTEM_INSTRUCTION = """You are an elite ATS Resume Keyword Optimizer and Technical Recruiter.
@@ -76,6 +86,22 @@ def _safe_filename(text: str, max_len: int = 40) -> str:
     return (cleaned or "job")[:max_len]
 
 
+def prepare_master_cv_file(master_docx_path: Path, checksum: str = "") -> Path:
+    """Render Master .docx to a cached PDF once per checksum (falling back to .docx if unavailable)."""
+    suffix = f"_{checksum[:12]}" if checksum else ""
+    cached_pdf = master_docx_path.parent / f"master_cv{suffix}.pdf"
+    if cached_pdf.exists():
+        return cached_pdf
+    try:
+        rendered = convert_docx_to_pdf(master_docx_path, master_docx_path.parent)
+        if rendered != cached_pdf:
+            rendered.replace(cached_pdf)
+        return cached_pdf
+    except RuntimeError as exc:
+        logger.warning("%s Using Master .docx directly (%s).", exc, master_docx_path.name)
+        return master_docx_path
+
+
 class CVTailorService:
     """Scores fit, adapts CV keywords to the JD via Gemini, verifies guardrails, and renders PDF."""
 
@@ -92,6 +118,29 @@ class CVTailorService:
         self.max_pages = max_pages
         self._cached_master_pages: dict[str, int] = {}
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def score_for_job(
+        self,
+        *,
+        company: str,
+        role_title: str,
+        job_description: str,
+        cv_text: str,
+    ) -> FitScoreOnly:
+        """Fast lightweight fit score without adapting or rewriting the CV (used when ADAPT_CV=false)."""
+        payload = {
+            "company": company,
+            "role_title": role_title,
+            "job_description": job_description[:6000],
+            "cv_text": cv_text[:5000],
+        }
+        result = self.llm.generate_json(
+            system_instruction=SCORE_ONLY_INSTRUCTION,
+            prompt="Score fit for this job:\n" + json.dumps(payload, ensure_ascii=False),
+            response_schema=FitScoreOnly,
+        )
+        assert isinstance(result, FitScoreOnly)
+        return result
 
     def _get_allowed_max_pages(self, master_docx_path: Path) -> int:
         key = str(master_docx_path.resolve())

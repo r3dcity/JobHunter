@@ -20,7 +20,7 @@ from jobhunter.apply.rate_limiter import RateLimiter
 from jobhunter.apply.session import BrowserSessionManager
 from jobhunter.config import Settings, load_candidate_kb, load_search_config
 from jobhunter.cv.docx_parser import parse_docx_cv
-from jobhunter.cv.tailor import CVTailorService
+from jobhunter.cv.tailor import CVTailorService, prepare_master_cv_file
 from jobhunter.db.models import ApplicationStatus
 from jobhunter.db.repository import Repository
 from jobhunter.gmail.classifier import EmailClassifier
@@ -196,6 +196,21 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
     )
     ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
 
+    master_cv_apply_path: Path | None = None
+    master_cv_drive_url = (
+        f"https://drive.google.com/file/d/{settings.google_master_cv_file_id}/view"
+        if settings.google_master_cv_file_id
+        else ""
+    )
+    if not settings.adapt_cv:
+        master_cv_apply_path = await asyncio.to_thread(
+            prepare_master_cv_file, master_cv.local_path, master_cv.checksum
+        )
+        logging.info(
+            "ADAPT_CV=false -> Applying directly with Master CV (%s)",
+            master_cv_apply_path.name,
+        )
+
     applied_count = 0
     async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
         search_page = await mgr.new_page()
@@ -261,84 +276,147 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                         platform="LinkedIn Easy Apply" if job.is_easy_apply else "External ATS",
                         job_url=job.job_url,
                         job_description=job.job_description,
-                        status=ApplicationStatus.TAILORING_CV,
+                        status=(
+                            ApplicationStatus.TAILORING_CV
+                            if settings.adapt_cv
+                            else ApplicationStatus.APPLYING
+                        ),
                     )
 
-                    logging.info(
-                        "Scoring & adapting CV keywords for %s — %s (%s)...",
-                        job.company,
-                        job.role_title,
-                        job.linkedin_job_id,
-                    )
-                    artifact = await asyncio.to_thread(
-                        tailor_svc.tailor_for_job,
-                        master_docx_path=master_cv.local_path,
-                        job_id=job.linkedin_job_id,
-                        company=job.company,
-                        role_title=job.role_title,
-                        job_description=job.job_description,
-                        render_pdf=True,
-                        parsed_cv=parsed_cv,
-                    )
+                    min_score = settings.min_fit_score
 
-                    min_score = max(settings.min_fit_score, search_cfg.filters.min_fit_score)
-                    if artifact.fit_score < min_score:
+                    if settings.adapt_cv:
                         logging.info(
-                            "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                            "Scoring & adapting CV keywords for %s — %s (%s)...",
                             job.company,
                             job.role_title,
-                            artifact.fit_score,
-                            min_score,
-                            artifact.fit_reasoning,
+                            job.linkedin_job_id,
                         )
-                        repo.update_application(
-                            app_record.application_id,
-                            fit_score=artifact.fit_score,
-                            fit_reasoning=artifact.fit_reasoning,
-                            status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                        artifact = await asyncio.to_thread(
+                            tailor_svc.tailor_for_job,
+                            master_docx_path=master_cv.local_path,
+                            job_id=job.linkedin_job_id,
+                            company=job.company,
+                            role_title=job.role_title,
+                            job_description=job.job_description,
+                            render_pdf=True,
+                            parsed_cv=parsed_cv,
                         )
-                        continue
+                        fit_score = artifact.fit_score
+                        fit_reasoning = artifact.fit_reasoning
 
-                    assert artifact.pdf_path is not None
-                    logging.info(
-                        "Applying to %s — %s (fit_score=%d, dry_run=%s)...",
-                        job.company,
-                        job.role_title,
-                        artifact.fit_score,
-                        dry_run,
-                    )
+                        if fit_score < min_score:
+                            logging.info(
+                                "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                                job.company,
+                                job.role_title,
+                                fit_score,
+                                min_score,
+                                fit_reasoning,
+                            )
+                            repo.update_application(
+                                app_record.application_id,
+                                fit_score=fit_score,
+                                fit_reasoning=fit_reasoning,
+                                status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                            )
+                            continue
 
-                    # Upload tailored CV to Google Drive concurrently while Playwright fills the form
-                    upload_task = asyncio.create_task(
-                        asyncio.to_thread(uploader.upload_pdf, artifact.pdf_path)
-                    )
-                    (outcome, ext_url), uploaded = await asyncio.gather(
-                        apply_to_linkedin_job(
+                        assert artifact.pdf_path is not None
+                        cv_file_for_apply = artifact.pdf_path
+                        logging.info(
+                            "Applying to %s — %s (fit_score=%d, dry_run=%s, adapt_cv=True)...",
+                            job.company,
+                            job.role_title,
+                            fit_score,
+                            dry_run,
+                        )
+
+                        upload_task = asyncio.create_task(
+                            asyncio.to_thread(uploader.upload_pdf, cv_file_for_apply)
+                        )
+                        (outcome, ext_url), uploaded = await asyncio.gather(
+                            apply_to_linkedin_job(
+                                page=search_page,
+                                job_url=job.job_url,
+                                company=job.company,
+                                role_title=job.role_title,
+                                cv_pdf_path=cv_file_for_apply,
+                                cv_summary_text=parsed_cv.full_text,
+                                adaptive_agent=adaptive_agent,
+                                ats_router=ats_router,
+                                rate_limiter=rate_limiter,
+                                dry_run=dry_run,
+                                linkedin_job_id=job.linkedin_job_id,
+                            ),
+                            upload_task,
+                        )
+                        cv_drive_url = uploaded.web_view_link
+                        repo.record_tailored_cv(
+                            application_db_id=app_record.id,
+                            master_cv_checksum=master_cv.checksum,
+                            docx_path=str(artifact.docx_path),
+                            pdf_path=str(cv_file_for_apply),
+                            drive_file_id=uploaded.file_id,
+                            drive_url=cv_drive_url,
+                            page_count=artifact.page_count,
+                            keywords_added=", ".join(artifact.keywords_emphasized),
+                        )
+                    else:
+                        assert master_cv_apply_path is not None
+                        cv_file_for_apply = master_cv_apply_path
+                        cv_drive_url = master_cv_drive_url
+
+                        if min_score > 0:
+                            score_res = await asyncio.to_thread(
+                                tailor_svc.score_for_job,
+                                company=job.company,
+                                role_title=job.role_title,
+                                job_description=job.job_description,
+                                cv_text=parsed_cv.full_text,
+                            )
+                            fit_score = score_res.fit_score
+                            fit_reasoning = score_res.fit_reasoning
+                            if fit_score < min_score:
+                                logging.info(
+                                    "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                                    job.company,
+                                    job.role_title,
+                                    fit_score,
+                                    min_score,
+                                    fit_reasoning,
+                                )
+                                repo.update_application(
+                                    app_record.application_id,
+                                    fit_score=fit_score,
+                                    fit_reasoning=fit_reasoning,
+                                    status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                                )
+                                continue
+                        else:
+                            fit_score = 100
+                            fit_reasoning = "Direct Master CV mode (MIN_FIT_SCORE=0, ADAPT_CV=false)"
+
+                        logging.info(
+                            "Applying with Master CV to %s — %s (fit_score=%d, dry_run=%s)...",
+                            job.company,
+                            job.role_title,
+                            fit_score,
+                            dry_run,
+                        )
+                        outcome, ext_url = await apply_to_linkedin_job(
                             page=search_page,
                             job_url=job.job_url,
                             company=job.company,
                             role_title=job.role_title,
-                            cv_pdf_path=artifact.pdf_path,
+                            cv_pdf_path=cv_file_for_apply,
                             cv_summary_text=parsed_cv.full_text,
                             adaptive_agent=adaptive_agent,
                             ats_router=ats_router,
                             rate_limiter=rate_limiter,
                             dry_run=dry_run,
                             linkedin_job_id=job.linkedin_job_id,
-                        ),
-                        upload_task,
-                    )
-
-                    repo.record_tailored_cv(
-                        application_db_id=app_record.id,
-                        master_cv_checksum=master_cv.checksum,
-                        docx_path=str(artifact.docx_path),
-                        pdf_path=str(artifact.pdf_path),
-                        drive_file_id=uploaded.file_id,
-                        drive_url=uploaded.web_view_link,
-                        page_count=artifact.page_count,
-                        keywords_added=", ".join(artifact.keywords_emphasized),
-                    )
+                        )
 
                     elapsed_s = asyncio.get_running_loop().time() - job_t0
                     if outcome.success:
@@ -351,10 +429,10 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                             app_record.application_id,
                             platform=outcome.platform,
                             external_url=ext_url,
-                            fit_score=artifact.fit_score,
-                            fit_reasoning=artifact.fit_reasoning,
-                            tailored_cv_local_path=str(artifact.pdf_path),
-                            tailored_cv_drive_url=uploaded.web_view_link,
+                            fit_score=fit_score,
+                            fit_reasoning=fit_reasoning,
+                            tailored_cv_local_path=str(cv_file_for_apply),
+                            tailored_cv_drive_url=cv_drive_url,
                             status=new_status,
                             applied_at=datetime.now(timezone.utc),
                             notes=(
@@ -384,10 +462,10 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                             app_record.application_id,
                             platform=outcome.platform,
                             external_url=ext_url,
-                            fit_score=artifact.fit_score,
-                            fit_reasoning=artifact.fit_reasoning,
-                            tailored_cv_local_path=str(artifact.pdf_path),
-                            tailored_cv_drive_url=uploaded.web_view_link,
+                            fit_score=fit_score,
+                            fit_reasoning=fit_reasoning,
+                            tailored_cv_local_path=str(cv_file_for_apply),
+                            tailored_cv_drive_url=cv_drive_url,
                             status=ApplicationStatus.ACTION_NEEDED_MANUAL,
                             notes=outcome.blocker_reason,
                         )
@@ -426,7 +504,9 @@ def apply_once(
     _configure_logging(verbose=verbose)
     settings = Settings()
     effective_dry_run = settings.dry_run if dry_run is None else dry_run
-    console.print(f"[cyan]Starting apply cycle (dry_run={effective_dry_run})...[/cyan]")
+    console.print(
+        f"[cyan]Starting apply cycle (dry_run={effective_dry_run}, adapt_cv={settings.adapt_cv})...[/cyan]"
+    )
     count = asyncio.run(_run_apply_cycle(settings, dry_run_override=effective_dry_run))
     console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
 
