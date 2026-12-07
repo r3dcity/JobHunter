@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from jobhunter.apply.session import BrowserSessionManager
 from jobhunter.config import Settings, load_candidate_kb, load_search_config
 from jobhunter.cv.docx_parser import parse_docx_cv
 from jobhunter.cv.tailor import CVTailorService, prepare_master_cv_file
+from jobhunter.dashboard import DashboardLogHandler, dashboard_state, start_dashboard_background
 from jobhunter.db.models import ApplicationStatus
 from jobhunter.db.repository import Repository
 from jobhunter.gmail.classifier import EmailClassifier
@@ -39,16 +42,25 @@ from jobhunter.llm.gemini_client import GeminiClient
 
 app = typer.Typer(help="JobHunter automated LinkedIn & ATS job application engine.")
 console = Console()
+_apply_lock = threading.Lock()
+_gmail_lock = threading.Lock()
 
 
 def _configure_logging(verbose: bool = False) -> None:
     level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(message)s",
-        datefmt="[%X]",
-        handlers=[RichHandler(console=console, rich_tracebacks=True)],
-    )
+    root = logging.getLogger()
+    if not any(isinstance(h, RichHandler) for h in root.handlers):
+        logging.basicConfig(
+            level=level,
+            format="%(message)s",
+            datefmt="[%X]",
+            handlers=[RichHandler(console=console, rich_tracebacks=True)],
+        )
+    else:
+        root.setLevel(level)
+
+    if not any(isinstance(h, DashboardLogHandler) for h in root.handlers):
+        root.addHandler(DashboardLogHandler(dashboard_state))
 
 
 def _build_google_clients(settings: Settings, repo: Repository):
@@ -118,36 +130,46 @@ def sync_cv() -> None:
     )
 
 
+def _poll_gmail_once(settings: Settings) -> int:
+    settings.ensure_dirs()
+    repo = Repository(settings.database_url)
+    dashboard_state.set_phase("Polling Gmail", "Checking Gmail inbox for recruiter & ATS responses...")
+    try:
+        _, _, gmail, tracker = _build_google_clients(settings, repo)
+        llm = GeminiClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            thinking_level=settings.gemini_thinking_level,
+        )
+        classifier = EmailClassifier(llm=llm, alert_on_rejection=settings.alert_on_rejection)
+        alerter = EmailAlerter(
+            gmail_service=gmail,
+            repo=repo,
+            email_to=settings.alert_email_to,
+            email_from=settings.alert_email_from,
+            sheet_id=settings.google_sheet_id,
+        )
+        watcher = GmailWatcher(
+            gmail_service=gmail,
+            repo=repo,
+            classifier=classifier,
+            alerter=alerter,
+            sheets_tracker=tracker,
+        )
+        count = watcher.poll_once()
+        logging.info("Gmail poll complete. Processed %d new message(s).", count)
+        return count
+    finally:
+        if not _apply_lock.locked():
+            dashboard_state.set_phase("Idle", "Waiting for next scheduled cycle", clear_job=True)
+
+
 @app.command("poll-gmail")
 def poll_gmail() -> None:
     """Poll Gmail once for application replies, update Google Sheet, and send email alerts."""
     _configure_logging()
     settings = Settings()
-    settings.ensure_dirs()
-    repo = Repository(settings.database_url)
-    _, _, gmail, tracker = _build_google_clients(settings, repo)
-
-    llm = GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-        thinking_level=settings.gemini_thinking_level,
-    )
-    classifier = EmailClassifier(llm=llm, alert_on_rejection=settings.alert_on_rejection)
-    alerter = EmailAlerter(
-        gmail_service=gmail,
-        repo=repo,
-        email_to=settings.alert_email_to,
-        email_from=settings.alert_email_from,
-        sheet_id=settings.google_sheet_id,
-    )
-    watcher = GmailWatcher(
-        gmail_service=gmail,
-        repo=repo,
-        classifier=classifier,
-        alerter=alerter,
-        sheets_tracker=tracker,
-    )
-    count = watcher.poll_once()
+    count = _poll_gmail_once(settings)
     console.print(f"[green]Gmail poll complete.[/green] Processed {count} new message(s).")
 
 
@@ -158,225 +180,188 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
     search_cfg = load_search_config(settings.search_profiles_path)
     kb = load_candidate_kb(settings.candidate_kb_path)
 
-    drive, _, gmail, tracker = _build_google_clients(settings, repo)
-    fetcher = MasterCVFetcher(drive, repo, settings.data_dir / "master_cv")
-    master_cv = fetcher.sync_master_cv(settings.google_master_cv_file_id)
-    parsed_cv = parse_docx_cv(master_cv.local_path)
-
-    llm = GeminiClient(
-        api_key=settings.gemini_api_key,
-        model=settings.gemini_model,
-        thinking_level=settings.gemini_thinking_level,
-    )
-    tailor_svc = CVTailorService(
-        llm=llm,
-        candidate_kb=kb,
-        output_dir=settings.data_dir / "tailored_cvs",
-    )
-    uploader = TailoredCVUploader(drive, settings.google_tailored_cv_folder_id)
-    alerter = EmailAlerter(
-        gmail_service=gmail,
-        repo=repo,
-        email_to=settings.alert_email_to,
-        email_from=settings.alert_email_from,
+    dashboard_state.configure(
+        dry_run=dry_run,
+        adapt_cv=settings.adapt_cv,
+        daily_cap=settings.daily_application_cap,
+        min_fit_score=settings.min_fit_score,
+        apply_interval_minutes=settings.apply_interval_minutes,
+        gmail_interval_minutes=settings.gmail_poll_interval_minutes,
         sheet_id=settings.google_sheet_id,
     )
-    rate_limiter = RateLimiter(
-        daily_cap=settings.daily_application_cap,
-        min_action_delay_sec=settings.min_action_delay_sec,
-        max_action_delay_sec=settings.max_action_delay_sec,
-        min_between_apps_sec=settings.min_between_apps_sec,
-        max_between_apps_sec=settings.max_between_apps_sec,
-    )
-    adaptive_agent = AdaptiveDOMFormAgent(
-        llm=llm,
-        candidate_kb=kb,
-        rate_limiter=rate_limiter,
-        screenshot_dir=settings.data_dir / "screenshots",
-    )
-    ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
+    dashboard_state.set_phase("Syncing Master CV", "Checking Google Drive for Master CV updates...", clear_job=True)
 
-    master_cv_apply_path: Path | None = None
-    master_cv_drive_url = (
-        f"https://drive.google.com/file/d/{settings.google_master_cv_file_id}/view"
-        if settings.google_master_cv_file_id
-        else ""
-    )
-    if not settings.adapt_cv:
-        master_cv_apply_path = await asyncio.to_thread(
-            prepare_master_cv_file, master_cv.local_path, master_cv.checksum
+    try:
+        drive, _, gmail, tracker = _build_google_clients(settings, repo)
+        fetcher = MasterCVFetcher(drive, repo, settings.data_dir / "master_cv")
+        master_cv = fetcher.sync_master_cv(settings.google_master_cv_file_id)
+        parsed_cv = parse_docx_cv(master_cv.local_path)
+
+        llm = GeminiClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            thinking_level=settings.gemini_thinking_level,
         )
-        logging.info(
-            "ADAPT_CV=false -> Applying directly with Master CV (%s)",
-            master_cv_apply_path.name,
+        tailor_svc = CVTailorService(
+            llm=llm,
+            candidate_kb=kb,
+            output_dir=settings.data_dir / "tailored_cvs",
         )
+        uploader = TailoredCVUploader(drive, settings.google_tailored_cv_folder_id)
+        alerter = EmailAlerter(
+            gmail_service=gmail,
+            repo=repo,
+            email_to=settings.alert_email_to,
+            email_from=settings.alert_email_from,
+            sheet_id=settings.google_sheet_id,
+        )
+        rate_limiter = RateLimiter(
+            daily_cap=settings.daily_application_cap,
+            min_action_delay_sec=settings.min_action_delay_sec,
+            max_action_delay_sec=settings.max_action_delay_sec,
+            min_between_apps_sec=settings.min_between_apps_sec,
+            max_between_apps_sec=settings.max_between_apps_sec,
+        )
+        adaptive_agent = AdaptiveDOMFormAgent(
+            llm=llm,
+            candidate_kb=kb,
+            rate_limiter=rate_limiter,
+            screenshot_dir=settings.data_dir / "screenshots",
+        )
+        ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
 
-    applied_count = 0
-    async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
-        search_page = await mgr.new_page()
-        if not await mgr.verify_linkedin_logged_in(search_page):
-            console.print("[red]LinkedIn not logged in. Run `jobhunter login-linkedin` first.[/red]")
-            return 0
+        master_cv_apply_path: Path | None = None
+        master_cv_drive_url = (
+            f"https://drive.google.com/file/d/{settings.google_master_cv_file_id}/view"
+            if settings.google_master_cv_file_id
+            else ""
+        )
+        if not settings.adapt_cv:
+            master_cv_apply_path = await asyncio.to_thread(
+                prepare_master_cv_file, master_cv.local_path, master_cv.checksum
+            )
+            logging.info(
+                "ADAPT_CV=false -> Applying directly with Master CV (%s)",
+                master_cv_apply_path.name,
+            )
 
-        retryable_statuses = {
-            ApplicationStatus.DISCOVERED,
-            ApplicationStatus.TAILORING_CV,
-            ApplicationStatus.APPLYING,
-            ApplicationStatus.FAILED,
-        }
+        applied_count = 0
+        async with BrowserSessionManager(settings.browser_user_data_dir, headless=settings.headless) as mgr:
+            search_page = await mgr.new_page()
+            dashboard_state.set_phase("Verifying Session", "Checking LinkedIn authentication...")
+            if not await mgr.verify_linkedin_logged_in(search_page):
+                console.print("[red]LinkedIn not logged in. Run `jobhunter login-linkedin` first.[/red]")
+                return 0
 
-        for profile in search_cfg.profiles:
-            if not profile.enabled:
-                continue
-            if not rate_limiter.can_apply(repo.count_applications_today()):
-                return applied_count
-
-            known_ids = {
-                a.linkedin_job_id
-                for a in repo.list_applications()
-                if a.status not in retryable_statuses
+            retryable_statuses = {
+                ApplicationStatus.DISCOVERED,
+                ApplicationStatus.TAILORING_CV,
+                ApplicationStatus.APPLYING,
+                ApplicationStatus.FAILED,
             }
-            async for job in iter_profile_jobs(
-                search_page,
-                profile,
-                rate_limiter,
-                screenshot_dir=settings.data_dir / "screenshots",
-                skip_job_ids=known_ids,
-            ):
+
+            for profile in search_cfg.profiles:
+                if not profile.enabled:
+                    continue
                 if not rate_limiter.can_apply(repo.count_applications_today()):
                     return applied_count
 
-                existing_app = repo.get_application_by_linkedin_id(job.linkedin_job_id)
-                if existing_app is not None and existing_app.status not in retryable_statuses:
-                    logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
-                    continue
+                dashboard_state.set_phase(
+                    "Scraping LinkedIn",
+                    f"Scanning listings for profile '{profile.name}' ({profile.keywords})",
+                    profile=profile.name,
+                    clear_job=True,
+                )
 
-                job_t0 = asyncio.get_running_loop().time()
-                try:
-                    ok, reject_reason = passes_static_filters(job, search_cfg.filters)
-                    if not ok:
-                        logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
-                        repo.upsert_application(
+                known_ids = {
+                    a.linkedin_job_id
+                    for a in repo.list_applications()
+                    if a.status not in retryable_statuses
+                }
+                async for job in iter_profile_jobs(
+                    search_page,
+                    profile,
+                    rate_limiter,
+                    screenshot_dir=settings.data_dir / "screenshots",
+                    skip_job_ids=known_ids,
+                ):
+                    if not rate_limiter.can_apply(repo.count_applications_today()):
+                        return applied_count
+
+                    existing_app = repo.get_application_by_linkedin_id(job.linkedin_job_id)
+                    if existing_app is not None and existing_app.status not in retryable_statuses:
+                        logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
+                        continue
+
+                    platform_label = "LinkedIn Easy Apply" if job.is_easy_apply else "External ATS"
+                    job_meta = {
+                        "job_id": job.linkedin_job_id,
+                        "company": job.company,
+                        "role_title": job.role_title,
+                        "platform": platform_label,
+                        "fit_score": 0,
+                    }
+
+                    job_t0 = asyncio.get_running_loop().time()
+                    try:
+                        ok, reject_reason = passes_static_filters(job, search_cfg.filters)
+                        if not ok:
+                            logging.info("Skipping %s — %s: %s", job.company, job.role_title, reject_reason)
+                            repo.upsert_application(
+                                linkedin_job_id=job.linkedin_job_id,
+                                company=job.company,
+                                role_title=job.role_title,
+                                location=job.location,
+                                job_url=job.job_url,
+                                job_description=job.job_description,
+                                status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                                fit_reasoning=reject_reason,
+                            )
+                            continue
+
+                        app_record = repo.upsert_application(
                             linkedin_job_id=job.linkedin_job_id,
                             company=job.company,
                             role_title=job.role_title,
                             location=job.location,
+                            platform=platform_label,
                             job_url=job.job_url,
                             job_description=job.job_description,
-                            status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                            fit_reasoning=reject_reason,
+                            status=(
+                                ApplicationStatus.TAILORING_CV
+                                if settings.adapt_cv
+                                else ApplicationStatus.APPLYING
+                            ),
                         )
-                        continue
 
-                    app_record = repo.upsert_application(
-                        linkedin_job_id=job.linkedin_job_id,
-                        company=job.company,
-                        role_title=job.role_title,
-                        location=job.location,
-                        platform="LinkedIn Easy Apply" if job.is_easy_apply else "External ATS",
-                        job_url=job.job_url,
-                        job_description=job.job_description,
-                        status=(
-                            ApplicationStatus.TAILORING_CV
-                            if settings.adapt_cv
-                            else ApplicationStatus.APPLYING
-                        ),
-                    )
+                        min_score = settings.min_fit_score
 
-                    min_score = settings.min_fit_score
-
-                    if settings.adapt_cv:
-                        logging.info(
-                            "Scoring & adapting CV keywords for %s — %s (%s)...",
-                            job.company,
-                            job.role_title,
-                            job.linkedin_job_id,
-                        )
-                        artifact = await asyncio.to_thread(
-                            tailor_svc.tailor_for_job,
-                            master_docx_path=master_cv.local_path,
-                            job_id=job.linkedin_job_id,
-                            company=job.company,
-                            role_title=job.role_title,
-                            job_description=job.job_description,
-                            render_pdf=True,
-                            parsed_cv=parsed_cv,
-                        )
-                        fit_score = artifact.fit_score
-                        fit_reasoning = artifact.fit_reasoning
-
-                        if fit_score < min_score:
+                        if settings.adapt_cv:
+                            dashboard_state.set_phase(
+                                "Tailoring CV",
+                                f"Scoring fit & adapting CV keywords for {job.company}",
+                                job=job_meta,
+                            )
                             logging.info(
-                                "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                                "Scoring & adapting CV keywords for %s — %s (%s)...",
                                 job.company,
                                 job.role_title,
-                                fit_score,
-                                min_score,
-                                fit_reasoning,
+                                job.linkedin_job_id,
                             )
-                            repo.update_application(
-                                app_record.application_id,
-                                fit_score=fit_score,
-                                fit_reasoning=fit_reasoning,
-                                status=ApplicationStatus.SKIPPED_LOW_MATCH,
-                            )
-                            continue
-
-                        assert artifact.pdf_path is not None
-                        cv_file_for_apply = artifact.pdf_path
-                        logging.info(
-                            "Applying to %s — %s (fit_score=%d, dry_run=%s, adapt_cv=True)...",
-                            job.company,
-                            job.role_title,
-                            fit_score,
-                            dry_run,
-                        )
-
-                        upload_task = asyncio.create_task(
-                            asyncio.to_thread(uploader.upload_pdf, cv_file_for_apply)
-                        )
-                        (outcome, ext_url), uploaded = await asyncio.gather(
-                            apply_to_linkedin_job(
-                                page=search_page,
-                                job_url=job.job_url,
-                                company=job.company,
-                                role_title=job.role_title,
-                                cv_pdf_path=cv_file_for_apply,
-                                cv_summary_text=parsed_cv.full_text,
-                                adaptive_agent=adaptive_agent,
-                                ats_router=ats_router,
-                                rate_limiter=rate_limiter,
-                                dry_run=dry_run,
-                                linkedin_job_id=job.linkedin_job_id,
-                            ),
-                            upload_task,
-                        )
-                        cv_drive_url = uploaded.web_view_link
-                        repo.record_tailored_cv(
-                            application_db_id=app_record.id,
-                            master_cv_checksum=master_cv.checksum,
-                            docx_path=str(artifact.docx_path),
-                            pdf_path=str(cv_file_for_apply),
-                            drive_file_id=uploaded.file_id,
-                            drive_url=cv_drive_url,
-                            page_count=artifact.page_count,
-                            keywords_added=", ".join(artifact.keywords_emphasized),
-                        )
-                    else:
-                        assert master_cv_apply_path is not None
-                        cv_file_for_apply = master_cv_apply_path
-                        cv_drive_url = master_cv_drive_url
-
-                        if min_score > 0:
-                            score_res = await asyncio.to_thread(
-                                tailor_svc.score_for_job,
+                            artifact = await asyncio.to_thread(
+                                tailor_svc.tailor_for_job,
+                                master_docx_path=master_cv.local_path,
+                                job_id=job.linkedin_job_id,
                                 company=job.company,
                                 role_title=job.role_title,
                                 job_description=job.job_description,
-                                cv_text=parsed_cv.full_text,
+                                render_pdf=True,
+                                parsed_cv=parsed_cv,
                             )
-                            fit_score = score_res.fit_score
-                            fit_reasoning = score_res.fit_reasoning
+                            fit_score = artifact.fit_score
+                            fit_reasoning = artifact.fit_reasoning
+                            job_meta["fit_score"] = fit_score
+
                             if fit_score < min_score:
                                 logging.info(
                                     "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
@@ -393,102 +378,199 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                                     status=ApplicationStatus.SKIPPED_LOW_MATCH,
                                 )
                                 continue
-                        else:
-                            fit_score = 100
-                            fit_reasoning = "Direct Master CV mode (MIN_FIT_SCORE=0, ADAPT_CV=false)"
 
-                        logging.info(
-                            "Applying with Master CV to %s — %s (fit_score=%d, dry_run=%s)...",
-                            job.company,
-                            job.role_title,
-                            fit_score,
-                            dry_run,
-                        )
-                        outcome, ext_url = await apply_to_linkedin_job(
-                            page=search_page,
-                            job_url=job.job_url,
-                            company=job.company,
-                            role_title=job.role_title,
-                            cv_pdf_path=cv_file_for_apply,
-                            cv_summary_text=parsed_cv.full_text,
-                            adaptive_agent=adaptive_agent,
-                            ats_router=ats_router,
-                            rate_limiter=rate_limiter,
-                            dry_run=dry_run,
-                            linkedin_job_id=job.linkedin_job_id,
-                        )
-
-                    elapsed_s = asyncio.get_running_loop().time() - job_t0
-                    if outcome.success:
-                        new_status = (
-                            ApplicationStatus.DRY_RUN_READY
-                            if outcome.dry_run
-                            else ApplicationStatus.APPLIED
-                        )
-                        updated = repo.update_application(
-                            app_record.application_id,
-                            platform=outcome.platform,
-                            external_url=ext_url,
-                            fit_score=fit_score,
-                            fit_reasoning=fit_reasoning,
-                            tailored_cv_local_path=str(cv_file_for_apply),
-                            tailored_cv_drive_url=cv_drive_url,
-                            status=new_status,
-                            applied_at=datetime.now(timezone.utc),
-                            notes=(
-                                ("Dry-run verified: " + outcome.screenshot_path)
-                                if outcome.dry_run
-                                else ""
-                            ),
-                        )
-                        tracker.sync_application(updated)
-                        applied_count += 1
-                        logging.info(
-                            "Completed %s — %s in %.1fs -> status=%s",
-                            job.company,
-                            job.role_title,
-                            elapsed_s,
-                            new_status.value,
-                        )
-                    else:
-                        logging.warning(
-                            "Manual action needed for %s — %s (%.1fs): %s",
-                            job.company,
-                            job.role_title,
-                            elapsed_s,
-                            outcome.blocker_reason,
-                        )
-                        updated = repo.update_application(
-                            app_record.application_id,
-                            platform=outcome.platform,
-                            external_url=ext_url,
-                            fit_score=fit_score,
-                            fit_reasoning=fit_reasoning,
-                            tailored_cv_local_path=str(cv_file_for_apply),
-                            tailored_cv_drive_url=cv_drive_url,
-                            status=ApplicationStatus.ACTION_NEEDED_MANUAL,
-                            notes=outcome.blocker_reason,
-                        )
-                        tracker.sync_application(updated)
-                        if settings.alert_email_to:
-                            alerter.send_manual_apply_packet(
-                                app=updated,
-                                reason=outcome.blocker_reason,
-                                drafted_answers=outcome.drafted_answers,
+                            assert artifact.pdf_path is not None
+                            cv_file_for_apply = artifact.pdf_path
+                            dashboard_state.set_phase(
+                                f"Applying ({platform_label})",
+                                f"Filling application form & uploading tailored CV for {job.company}",
+                                job=job_meta,
                             )
-                except Exception as exc:
-                    logging.exception(
-                        "Error processing job %s (%s — %s): %s",
-                        job.linkedin_job_id,
-                        job.company,
-                        job.role_title,
-                        exc,
+                            logging.info(
+                                "Applying to %s — %s (fit_score=%d, dry_run=%s, adapt_cv=True)...",
+                                job.company,
+                                job.role_title,
+                                fit_score,
+                                dry_run,
+                            )
+
+                            upload_task = asyncio.create_task(
+                                asyncio.to_thread(uploader.upload_pdf, cv_file_for_apply)
+                            )
+                            (outcome, ext_url), uploaded = await asyncio.gather(
+                                apply_to_linkedin_job(
+                                    page=search_page,
+                                    job_url=job.job_url,
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    cv_pdf_path=cv_file_for_apply,
+                                    cv_summary_text=parsed_cv.full_text,
+                                    adaptive_agent=adaptive_agent,
+                                    ats_router=ats_router,
+                                    rate_limiter=rate_limiter,
+                                    dry_run=dry_run,
+                                    linkedin_job_id=job.linkedin_job_id,
+                                ),
+                                upload_task,
+                            )
+                            cv_drive_url = uploaded.web_view_link
+                            repo.record_tailored_cv(
+                                application_db_id=app_record.id,
+                                master_cv_checksum=master_cv.checksum,
+                                docx_path=str(artifact.docx_path),
+                                pdf_path=str(cv_file_for_apply),
+                                drive_file_id=uploaded.file_id,
+                                drive_url=cv_drive_url,
+                                page_count=artifact.page_count,
+                                keywords_added=", ".join(artifact.keywords_emphasized),
+                            )
+                        else:
+                            assert master_cv_apply_path is not None
+                            cv_file_for_apply = master_cv_apply_path
+                            cv_drive_url = master_cv_drive_url
+
+                            if min_score > 0:
+                                dashboard_state.set_phase(
+                                    "Scoring Fit",
+                                    f"Evaluating fit score against Master CV for {job.company}",
+                                    job=job_meta,
+                                )
+                                score_res = await asyncio.to_thread(
+                                    tailor_svc.score_for_job,
+                                    company=job.company,
+                                    role_title=job.role_title,
+                                    job_description=job.job_description,
+                                    cv_text=parsed_cv.full_text,
+                                )
+                                fit_score = score_res.fit_score
+                                fit_reasoning = score_res.fit_reasoning
+                                job_meta["fit_score"] = fit_score
+                                if fit_score < min_score:
+                                    logging.info(
+                                        "Skipping %s — %s: fit_score=%d < min_score=%d (%s)",
+                                        job.company,
+                                        job.role_title,
+                                        fit_score,
+                                        min_score,
+                                        fit_reasoning,
+                                    )
+                                    repo.update_application(
+                                        app_record.application_id,
+                                        fit_score=fit_score,
+                                        fit_reasoning=fit_reasoning,
+                                        status=ApplicationStatus.SKIPPED_LOW_MATCH,
+                                    )
+                                    continue
+                            else:
+                                fit_score = 100
+                                fit_reasoning = "Direct Master CV mode (MIN_FIT_SCORE=0, ADAPT_CV=false)"
+                                job_meta["fit_score"] = fit_score
+
+                            dashboard_state.set_phase(
+                                f"Applying ({platform_label})",
+                                f"Submitting Master CV application to {job.company}",
+                                job=job_meta,
+                            )
+                            logging.info(
+                                "Applying with Master CV to %s — %s (fit_score=%d, dry_run=%s)...",
+                                job.company,
+                                job.role_title,
+                                fit_score,
+                                dry_run,
+                            )
+                            outcome, ext_url = await apply_to_linkedin_job(
+                                page=search_page,
+                                job_url=job.job_url,
+                                company=job.company,
+                                role_title=job.role_title,
+                                cv_pdf_path=cv_file_for_apply,
+                                cv_summary_text=parsed_cv.full_text,
+                                adaptive_agent=adaptive_agent,
+                                ats_router=ats_router,
+                                rate_limiter=rate_limiter,
+                                dry_run=dry_run,
+                                linkedin_job_id=job.linkedin_job_id,
+                            )
+
+                        elapsed_s = asyncio.get_running_loop().time() - job_t0
+                        if outcome.success:
+                            new_status = (
+                                ApplicationStatus.DRY_RUN_READY
+                                if outcome.dry_run
+                                else ApplicationStatus.APPLIED
+                            )
+                            updated = repo.update_application(
+                                app_record.application_id,
+                                platform=outcome.platform,
+                                external_url=ext_url,
+                                fit_score=fit_score,
+                                fit_reasoning=fit_reasoning,
+                                tailored_cv_local_path=str(cv_file_for_apply),
+                                tailored_cv_drive_url=cv_drive_url,
+                                status=new_status,
+                                applied_at=datetime.now(timezone.utc),
+                                notes=(
+                                    ("Dry-run verified: " + outcome.screenshot_path)
+                                    if outcome.dry_run
+                                    else ""
+                                ),
+                            )
+                            tracker.sync_application(updated)
+                            applied_count += 1
+                            logging.info(
+                                "Completed %s — %s in %.1fs -> status=%s",
+                                job.company,
+                                job.role_title,
+                                elapsed_s,
+                                new_status.value,
+                            )
+                        else:
+                            logging.warning(
+                                "Manual action needed for %s — %s (%.1fs): %s",
+                                job.company,
+                                job.role_title,
+                                elapsed_s,
+                                outcome.blocker_reason,
+                            )
+                            updated = repo.update_application(
+                                app_record.application_id,
+                                platform=outcome.platform,
+                                external_url=ext_url,
+                                fit_score=fit_score,
+                                fit_reasoning=fit_reasoning,
+                                tailored_cv_local_path=str(cv_file_for_apply),
+                                tailored_cv_drive_url=cv_drive_url,
+                                status=ApplicationStatus.ACTION_NEEDED_MANUAL,
+                                notes=outcome.blocker_reason,
+                            )
+                            tracker.sync_application(updated)
+                            if settings.alert_email_to:
+                                alerter.send_manual_apply_packet(
+                                    app=updated,
+                                    reason=outcome.blocker_reason,
+                                    drafted_answers=outcome.drafted_answers,
+                                )
+                    except Exception as exc:
+                        logging.exception(
+                            "Error processing job %s (%s — %s): %s",
+                            job.linkedin_job_id,
+                            job.company,
+                            job.role_title,
+                            exc,
+                        )
+                        continue
+
+                    await rate_limiter.between_applications_pause()
+                    dashboard_state.set_phase(
+                        "Scraping LinkedIn",
+                        f"Continuing scan on profile '{profile.name}'",
+                        profile=profile.name,
+                        clear_job=True,
                     )
-                    continue
 
-                await rate_limiter.between_applications_pause()
-
-    return applied_count
+        return applied_count
+    finally:
+        dashboard_state.set_phase("Idle", "Waiting for next scheduled cycle", clear_job=True)
 
 
 @app.command("apply-once")
@@ -503,28 +585,116 @@ def apply_once(
     """Run one LinkedIn + External ATS discovery and application cycle."""
     _configure_logging(verbose=verbose)
     settings = Settings()
+    settings.ensure_dirs()
     effective_dry_run = settings.dry_run if dry_run is None else dry_run
+    dashboard_state.configure(mode="apply-once", dry_run=effective_dry_run, adapt_cv=settings.adapt_cv)
+
+    server = None
+    if settings.dashboard_enabled:
+        repo = Repository(settings.database_url)
+        server = start_dashboard_background(
+            repo=repo,
+            host=settings.dashboard_host,
+            port=settings.dashboard_port,
+        )
+
     console.print(
         f"[cyan]Starting apply cycle (dry_run={effective_dry_run}, adapt_cv={settings.adapt_cv})...[/cyan]"
     )
-    count = asyncio.run(_run_apply_cycle(settings, dry_run_override=effective_dry_run))
-    console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
+    try:
+        count = asyncio.run(_run_apply_cycle(settings, dry_run_override=effective_dry_run))
+        console.print(f"[green]Apply cycle finished.[/green] Completed {count} application(s).")
+    finally:
+        if server is not None:
+            server.stop()
 
 
-@app.command("run-daemon")
-def run_daemon() -> None:
-    """Start the continuous scheduler for both Gmail response tracking and job applications."""
-    _configure_logging()
-    settings = Settings()
+def _start_supervised_runtime(settings: Settings, *, start_scheduler: bool = True) -> None:
+    settings.ensure_dirs()
+    repo = Repository(settings.database_url)
+    dashboard_state.configure(
+        mode="daemon" if start_scheduler else "dashboard",
+        dry_run=settings.dry_run,
+        adapt_cv=settings.adapt_cv,
+        daily_cap=settings.daily_application_cap,
+        min_fit_score=settings.min_fit_score,
+        apply_interval_minutes=settings.apply_interval_minutes,
+        gmail_interval_minutes=settings.gmail_poll_interval_minutes,
+        sheet_id=settings.google_sheet_id,
+    )
+
+    def _safe_apply_job() -> None:
+        if not _apply_lock.acquire(blocking=False):
+            logging.info("Skipping apply trigger: an apply cycle is already active.")
+            return
+        try:
+            asyncio.run(_run_apply_cycle(settings))
+        finally:
+            if start_scheduler:
+                dashboard_state.set_schedule_targets(
+                    next_apply_epoch=time.time() + settings.apply_interval_minutes * 60
+                )
+            _apply_lock.release()
+
+    def _safe_gmail_job() -> None:
+        if not _gmail_lock.acquire(blocking=False):
+            logging.info("Skipping Gmail poll: a poll is already active.")
+            return
+        try:
+            _poll_gmail_once(settings)
+        finally:
+            if start_scheduler:
+                dashboard_state.set_schedule_targets(
+                    next_gmail_epoch=time.time() + settings.gmail_poll_interval_minutes * 60
+                )
+            _gmail_lock.release()
+
+    def _trigger_apply_async() -> bool:
+        if _apply_lock.locked():
+            return False
+        threading.Thread(target=_safe_apply_job, name="manual-apply", daemon=True).start()
+        return True
+
+    def _trigger_gmail_async() -> bool:
+        if _gmail_lock.locked():
+            return False
+        threading.Thread(target=_safe_gmail_job, name="manual-gmail", daemon=True).start()
+        return True
+
+    dashboard_state.set_triggers(on_apply=_trigger_apply_async, on_gmail=_trigger_gmail_async)
+
+    start_dashboard_background(
+        repo=repo,
+        host=settings.dashboard_host,
+        port=settings.dashboard_port,
+    )
+    console.print(
+        f"[bold green]Live Dashboard UI:[/bold green] http://localhost:{settings.dashboard_port}"
+    )
+
+    if not start_scheduler:
+        console.print("[cyan]Dashboard running in interactive mode. Press Ctrl+C to stop.[/cyan]")
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            return
+
+    now = time.time()
+    dashboard_state.set_schedule_targets(
+        next_apply_epoch=now + settings.apply_interval_minutes * 60,
+        next_gmail_epoch=now + settings.gmail_poll_interval_minutes * 60,
+    )
+
     scheduler = BlockingScheduler()
     scheduler.add_job(
-        poll_gmail,
+        _safe_gmail_job,
         "interval",
         minutes=settings.gmail_poll_interval_minutes,
         id="gmail_watcher",
     )
     scheduler.add_job(
-        lambda: asyncio.run(_run_apply_cycle(settings)),
+        _safe_apply_job,
         "interval",
         minutes=settings.apply_interval_minutes,
         id="apply_cycle",
@@ -535,6 +705,29 @@ def run_daemon() -> None:
         f"Apply cycle every {settings.apply_interval_minutes}m, dry_run={settings.dry_run})."
     )
     scheduler.start()
+
+
+@app.command("dashboard")
+def run_dashboard_only(
+    port: int | None = typer.Option(None, "--port", "-p", help="Override DASHBOARD_PORT."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Launch the live HTML/JS Web Dashboard (trigger Apply or Gmail cycles from the browser)."""
+    _configure_logging(verbose=verbose)
+    settings = Settings()
+    if port is not None:
+        settings.dashboard_port = port
+    _start_supervised_runtime(settings, start_scheduler=False)
+
+
+@app.command("run-daemon")
+def run_daemon(
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Start the continuous scheduler + live Web Dashboard (`http://localhost:8765`)."""
+    _configure_logging(verbose=verbose)
+    settings = Settings()
+    _start_supervised_runtime(settings, start_scheduler=True)
 
 
 if __name__ == "__main__":

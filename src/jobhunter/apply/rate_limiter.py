@@ -51,6 +51,12 @@ class RateLimiter:
         await asyncio.sleep(random.uniform(0.6, 1.3))
 
     async def between_applications_pause(self) -> None:
+        from jobhunter.dashboard.state import dashboard_state
+
         delay = random.uniform(self.min_between_apps_sec, self.max_between_apps_sec)
         logger.info("Cooling down %.0fs before next application...", delay)
-        await asyncio.sleep(delay)
+        dashboard_state.set_cooldown(delay)
+        try:
+            await asyncio.sleep(delay)
+        finally:
+            dashboard_state.set_cooldown(None)

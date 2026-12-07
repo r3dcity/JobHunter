@@ -125,6 +125,11 @@ class Settings(BaseSettings):
     gmail_poll_interval_minutes: int = 5
     apply_interval_minutes: int = 30
 
+    # Live Web Dashboard
+    dashboard_enabled: bool = True
+    dashboard_host: str = "0.0.0.0"
+    dashboard_port: int = 8765
+
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "master_cv").mkdir(parents=True, exist_ok=True)

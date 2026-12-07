@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JobHunter Operations Console — Live Automation &amp; Application Tracker</title>
+  <meta
+    name="description"
+    content="Real-time operational dashboard for JobHunter: live browser actions, cooldown and schedule countdown timers, application KPIs, and Gmail reply status ledger."
+  />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">JH</div>
+      <div class="brand-titles">
+        <h1>JobHunter Operations</h1>
+        <div class="brand-subtitle">
+          <span id="conn-dot" class="conn-dot"></span>
+          <span id="conn-label">Connecting to live stream...</span>
+          <span aria-hidden="true">·</span>
+          <span id="uptime-label" class="tabular">Uptime 00:00</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <span id="tag-run-mode" class="mode-tag dryrun">DRY RUN</span>
+      <span id="tag-cv-mode" class="mode-tag">ADAPT CV</span>
+      <a
+        id="btn-open-sheet"
+        class="btn"
+        href="#"
+        target="_blank"
+        rel="noopener noreferrer"
+        style="display: none;"
+      >Open Google Sheet</a>
+      <button id="btn-trigger-gmail" type="button" class="btn">Poll Gmail Now</button>
+      <button id="btn-trigger-apply" type="button" class="btn btn-primary">Run Apply Cycle</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Live Action & Countdown Command Strip -->
+    <section class="command-grid" aria-label="Live engine status and countdown timers">
+      <article class="panel">
+        <div class="panel-header">
+          <span class="eyebrow">Live Engine Activity</span>
+          <span id="phase-pill" class="phase-indicator">
+            <span class="pulse-ring"></span>
+            <span id="phase-text">Idle</span>
+          </span>
+        </div>
+
+        <h2 id="live-headline" class="live-action-headline">Waiting for next scheduled cycle</h2>
+        <p id="live-detail" class="live-action-detail">
+          Engine ready. Stream updates automatically as LinkedIn cards, CV tailoring, and ATS forms execute.
+        </p>
+
+        <div class="active-job-bar">
+          <div class="active-job-meta">
+            <span class="meta-chip">Profile: <strong id="meta-profile">—</strong></span>
+            <span class="meta-chip">Platform: <strong id="meta-platform">—</strong></span>
+            <span class="meta-chip">Min Fit: <strong id="meta-min-fit">70</strong></span>
+          </div>
+          <span id="meta-job-elapsed" class="meta-chip tabular">Step Elapsed: <strong>—</strong></span>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-header">
+          <span class="eyebrow">Live Countdown Timers</span>
+          <span id="engine-mode-label" class="eyebrow">Mode: Daemon</span>
+        </div>
+
+        <div class="timers-grid">
+          <div class="timer-slot">
+            <span class="timer-label">Next Job Cooldown</span>
+            <div id="timer-cooldown" class="timer-readout">—</div>
+            <div class="progress-track">
+              <div id="bar-cooldown" class="progress-fill amber"></div>
+            </div>
+          </div>
+
+          <div class="timer-slot">
+            <span class="timer-label">Next Apply Cycle</span>
+            <div id="timer-apply" class="timer-readout">—</div>
+            <div class="progress-track">
+              <div id="bar-apply" class="progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="timer-slot">
+            <span class="timer-label">Next Gmail Check</span>
+            <div id="timer-gmail" class="timer-readout">—</div>
+            <div class="progress-track">
+              <div id="bar-gmail" class="progress-fill"></div>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- KPI Metrics Strip -->
+    <section class="kpi-grid" aria-label="Application metrics summary">
+      <div class="kpi-block">
+        <span class="kpi-title">Applied Today / Daily Cap</span>
+        <div class="kpi-value-row">
+          <span id="kpi-today" class="kpi-number">0 / 15</span>
+          <span id="kpi-today-pct" class="kpi-sub tabular">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="bar-daily-cap" class="progress-fill emerald"></div>
+        </div>
+      </div>
+
+      <div class="kpi-block">
+        <span class="kpi-title">Total Jobs Applied</span>
+        <div class="kpi-value-row">
+          <span id="kpi-total-applied" class="kpi-number">0</span>
+          <span id="kpi-dry-run-count" class="kpi-sub tabular">0 dry-run ready</span>
+        </div>
+        <span id="kpi-tracked-total" class="kpi-sub tabular">0 total jobs evaluated</span>
+      </div>
+
+      <div class="kpi-block">
+        <span class="kpi-title">Positive Company Replies</span>
+        <div class="kpi-value-row">
+          <span id="kpi-positive" class="kpi-number">0</span>
+          <span id="kpi-rejected" class="kpi-sub tabular">0 rejected</span>
+        </div>
+        <span id="kpi-positive-breakdown" class="kpi-sub tabular">0 interviews · 0 assessments · 0 offers</span>
+      </div>
+
+      <div class="kpi-block">
+        <span class="kpi-title">Manual Action &amp; Filtered</span>
+        <div class="kpi-value-row">
+          <span id="kpi-manual" class="kpi-number">0</span>
+          <span class="kpi-sub">1-click packets</span>
+        </div>
+        <span id="kpi-skipped" class="kpi-sub tabular">0 skipped (low fit / rules)</span>
+      </div>
+    </section>
+
+    <!-- Live Action Console & Applications Ledger -->
+    <section class="workspace-grid">
+      <article class="panel" aria-label="Live action event stream">
+        <div class="panel-header">
+          <span class="eyebrow">Live Action Stream</span>
+          <div class="console-toolbar">
+            <button id="btn-autoscroll" type="button" class="btn btn-ghost">Auto-scroll: ON</button>
+            <button id="btn-clear-logs" type="button" class="btn btn-ghost">Clear</button>
+          </div>
+        </div>
+        <div id="log-viewport" class="log-viewport" role="log" aria-live="polite">
+          <div class="empty-state">Waiting for live engine events...</div>
+        </div>
+      </article>
+
+      <article class="panel" aria-label="Tracked job applications">
+        <div class="panel-header">
+          <span class="eyebrow">Applications Ledger</span>
+          <span id="ledger-count" class="eyebrow tabular">0 rows</span>
+        </div>
+
+        <div class="ledger-controls">
+          <div class="filter-tabs" role="tablist">
+            <button type="button" class="tab-btn active" data-filter="all">All</button>
+            <button type="button" class="tab-btn" data-filter="applied">Applied</button>
+            <button type="button" class="tab-btn" data-filter="positive">Replies</button>
+            <button type="button" class="tab-btn" data-filter="manual">Manual Action</button>
+            <button type="button" class="tab-btn" data-filter="skipped">Skipped</button>
+          </div>
+          <input
+            id="input-search-apps"
+            type="search"
+            class="search-input"
+            placeholder="Search company, role, status..."
+            aria-label="Search applications"
+          />
+        </div>
+
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Company &amp; Role</th>
+                <th>Platform</th>
+                <th>Fit</th>
+                <th>Status</th>
+                <th>Links</th>
+              </tr>
+            </thead>
+            <tbody id="apps-tbody">
+              <tr>
+                <td colspan="5" class="empty-state">No applications recorded yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
