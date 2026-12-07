@@ -7,8 +7,11 @@ RUN npm run build
 
 FROM mcr.microsoft.com/playwright/python:v1.48.0-noble
 
+# Base image provides Python 3.12 (Ubuntu 24.04) + Playwright Chromium
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    HEADLESS=true \
+    HF_HOME=/app/data/hf_cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libreoffice-writer \
@@ -22,7 +25,11 @@ COPY src/ ./src/
 COPY config/ ./config/
 COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
-RUN pip install --no-cache-dir -e .
+# Install CPU-only PyTorch wheel first (keeps image compact) + JobHunter with Laya ML extra
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch && \
+    pip install --no-cache-dir -e ".[ml]"
+
+EXPOSE 8765
 
 EXPOSE 8000
 
