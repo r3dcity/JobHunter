@@ -203,7 +203,12 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
             console.print("[red]LinkedIn not logged in. Run `jobhunter login-linkedin` first.[/red]")
             return 0
 
-        apply_page = await mgr.new_page()
+        retryable_statuses = {
+            ApplicationStatus.DISCOVERED,
+            ApplicationStatus.TAILORING_CV,
+            ApplicationStatus.APPLYING,
+            ApplicationStatus.FAILED,
+        }
 
         for profile in search_cfg.profiles:
             if not profile.enabled:
@@ -211,7 +216,11 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
             if not rate_limiter.can_apply(repo.count_applications_today()):
                 return applied_count
 
-            known_ids = {a.linkedin_job_id for a in repo.list_applications()}
+            known_ids = {
+                a.linkedin_job_id
+                for a in repo.list_applications()
+                if a.status not in retryable_statuses
+            }
             async for job in iter_profile_jobs(
                 search_page,
                 profile,
@@ -222,10 +231,12 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                 if not rate_limiter.can_apply(repo.count_applications_today()):
                     return applied_count
 
-                if repo.get_application_by_linkedin_id(job.linkedin_job_id) is not None:
+                existing_app = repo.get_application_by_linkedin_id(job.linkedin_job_id)
+                if existing_app is not None and existing_app.status not in retryable_statuses:
                     logging.info("Skipping %s (%s): already processed.", job.company, job.linkedin_job_id)
                     continue
 
+                job_t0 = asyncio.get_running_loop().time()
                 try:
                     ok, reject_reason = passes_static_filters(job, search_cfg.filters)
                     if not ok:
@@ -254,12 +265,13 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                     )
 
                     logging.info(
-                        "Scoring & tailoring CV for %s — %s (%s)...",
+                        "Scoring & adapting CV keywords for %s — %s (%s)...",
                         job.company,
                         job.role_title,
                         job.linkedin_job_id,
                     )
-                    artifact = tailor_svc.tailor_for_job(
+                    artifact = await asyncio.to_thread(
+                        tailor_svc.tailor_for_job,
                         master_docx_path=master_cv.local_path,
                         job_id=job.linkedin_job_id,
                         company=job.company,
@@ -288,7 +300,35 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                         continue
 
                     assert artifact.pdf_path is not None
-                    uploaded = uploader.upload_pdf(artifact.pdf_path)
+                    logging.info(
+                        "Applying to %s — %s (fit_score=%d, dry_run=%s)...",
+                        job.company,
+                        job.role_title,
+                        artifact.fit_score,
+                        dry_run,
+                    )
+
+                    # Upload tailored CV to Google Drive concurrently while Playwright fills the form
+                    upload_task = asyncio.create_task(
+                        asyncio.to_thread(uploader.upload_pdf, artifact.pdf_path)
+                    )
+                    (outcome, ext_url), uploaded = await asyncio.gather(
+                        apply_to_linkedin_job(
+                            page=search_page,
+                            job_url=job.job_url,
+                            company=job.company,
+                            role_title=job.role_title,
+                            cv_pdf_path=artifact.pdf_path,
+                            cv_summary_text=parsed_cv.full_text,
+                            adaptive_agent=adaptive_agent,
+                            ats_router=ats_router,
+                            rate_limiter=rate_limiter,
+                            dry_run=dry_run,
+                            linkedin_job_id=job.linkedin_job_id,
+                        ),
+                        upload_task,
+                    )
+
                     repo.record_tailored_cv(
                         application_db_id=app_record.id,
                         master_cv_checksum=master_cv.checksum,
@@ -300,26 +340,7 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                         keywords_added=", ".join(artifact.keywords_emphasized),
                     )
 
-                    logging.info(
-                        "Applying to %s — %s (fit_score=%d, dry_run=%s)...",
-                        job.company,
-                        job.role_title,
-                        artifact.fit_score,
-                        dry_run,
-                    )
-                    outcome, ext_url = await apply_to_linkedin_job(
-                        page=apply_page,
-                        job_url=job.job_url,
-                        company=job.company,
-                        role_title=job.role_title,
-                        cv_pdf_path=artifact.pdf_path,
-                        cv_summary_text=parsed_cv.full_text,
-                        adaptive_agent=adaptive_agent,
-                        ats_router=ats_router,
-                        rate_limiter=rate_limiter,
-                        dry_run=dry_run,
-                    )
-
+                    elapsed_s = asyncio.get_running_loop().time() - job_t0
                     if outcome.success:
                         new_status = (
                             ApplicationStatus.DRY_RUN_READY
@@ -345,16 +366,18 @@ async def _run_apply_cycle(settings: Settings, dry_run_override: bool | None = N
                         tracker.sync_application(updated)
                         applied_count += 1
                         logging.info(
-                            "Completed %s — %s -> status=%s",
+                            "Completed %s — %s in %.1fs -> status=%s",
                             job.company,
                             job.role_title,
+                            elapsed_s,
                             new_status.value,
                         )
                     else:
                         logging.warning(
-                            "Manual action needed for %s — %s: %s",
+                            "Manual action needed for %s — %s (%.1fs): %s",
                             job.company,
                             job.role_title,
+                            elapsed_s,
                             outcome.blocker_reason,
                         )
                         updated = repo.update_application(

@@ -453,10 +453,10 @@ class AdaptiveDOMFormAgent:
 
                 try:
                     if act.action == "upload_cv":
-                        await locator.set_input_files(str(cv_pdf_path))
+                        await locator.set_input_files(str(cv_pdf_path), timeout=3000)
                         drafted_answers[label] = cv_pdf_path.name
                     elif act.action == "fill":
-                        await locator.fill(act.value)
+                        await locator.fill(act.value, timeout=3000)
                         drafted_answers[label] = act.value
                         if fdesc and fdesc.is_autocomplete:
                             await self._select_autocomplete_option(page)
@@ -478,7 +478,7 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            btn_locator, is_final = await self._resolve_next_button(page, plan, buttons)
+            btn_locator, btn_meta, is_final = await self._resolve_next_button(page, plan, buttons)
 
             if is_final and dry_run:
                 safe_comp = re.sub(r"[^A-Za-z0-9]+", "_", company).strip("_")[:20] or "company"
@@ -493,7 +493,7 @@ class AdaptiveDOMFormAgent:
                     screenshot_path=str(shot),
                 )
 
-            if btn_locator is None:
+            if btn_locator is None and btn_meta is None:
                 return ApplyOutcome(
                     success=False,
                     dry_run=dry_run,
@@ -502,9 +502,33 @@ class AdaptiveDOMFormAgent:
                     drafted_answers=drafted_answers,
                 )
 
-            await btn_locator.scroll_into_view_if_needed()
-            await btn_locator.click()
-            await self.rate_limiter.human_pause()
+            clicked_next = False
+            if btn_locator is not None:
+                try:
+                    await btn_locator.scroll_into_view_if_needed(timeout=2500)
+                    await btn_locator.click(timeout=2500)
+                    clicked_next = True
+                except Exception:
+                    clicked_next = False
+
+            if not clicked_next:
+                target_text = (
+                    (btn_meta.text or btn_meta.aria_label)
+                    if btn_meta
+                    else plan.next_button_text
+                )
+                clicked_next = await self._js_fallback_click_button(page, target_text, is_final)
+
+            if not clicked_next:
+                return ApplyOutcome(
+                    success=False,
+                    dry_run=dry_run,
+                    platform=platform_name,
+                    blocker_reason=f"Next/Submit button could not be clicked on step {step}.",
+                    drafted_answers=drafted_answers,
+                )
+
+            await self.rate_limiter.step_pause()
 
             if is_final:
                 for _ in range(10):
@@ -515,7 +539,7 @@ class AdaptiveDOMFormAgent:
                             platform=platform_name,
                             drafted_answers=drafted_answers,
                         )
-                    await asyncio.sleep(0.6)
+                    await asyncio.sleep(0.45)
 
         return ApplyOutcome(
             success=False,
@@ -525,8 +549,43 @@ class AdaptiveDOMFormAgent:
             drafted_answers=drafted_answers,
         )
 
+    async def _js_fallback_click_button(self, page: Page, target_text: str, is_final: bool) -> bool:
+        return bool(
+            await page.evaluate(
+                """
+                ({ targetText, isFinal }) => {
+                  const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
+                  const SUB_RE = /(submit\\s+application|submit|send\\s+application|apply\\s+now|trimite[tț]i\\s+candidatura|trimite\\s+candidatura|trimite[tț]i\\s+aplica[tț]ia|trimite)/i;
+                  const NXT_RE = /(review|next|continue|verificare|revizuire|[îi]nainte|continuare|continu[aă])/i;
+                  const roots = [document];
+                  const sh = document.querySelector('[data-testid="interop-shadowdom"]');
+                  if (sh && sh.shadowRoot) roots.unshift(sh.shadowRoot);
+
+                  for (const r of roots) {
+                    for (const b of r.querySelectorAll('button, input[type="submit"], [role="button"]')) {
+                      if (b.disabled) continue;
+                      const rect = b.getBoundingClientRect();
+                      if (rect.width < 20 || rect.height < 16) continue;
+                      const lbl = `${clean(b.innerText || b.value || b.textContent)} ${clean(b.getAttribute('aria-label'))}`;
+                      if (
+                        (targetText && lbl.toLowerCase().includes(targetText.toLowerCase())) ||
+                        (isFinal ? SUB_RE.test(lbl) : NXT_RE.test(lbl))
+                      ) {
+                        b.scrollIntoView({ block: 'center' });
+                        b.click();
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                }
+                """,
+                {"targetText": target_text, "isFinal": is_final},
+            )
+        )
+
     async def _select_autocomplete_option(self, page: Page) -> None:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.4)
         option = page.locator(
             "[role='listbox'] [role='option'], "
             ".basic-typeahead__selectable, "
@@ -534,8 +593,8 @@ class AdaptiveDOMFormAgent:
         ).first
         try:
             if await option.count() > 0 and await option.is_visible():
-                await option.click()
-                await asyncio.sleep(0.25)
+                await option.click(timeout=2000)
+                await asyncio.sleep(0.2)
         except Exception:
             pass
 
@@ -562,52 +621,147 @@ class AdaptiveDOMFormAgent:
         if await label_loc.count() > 0:
             try:
                 if await label_loc.is_visible():
-                    await label_loc.click()
+                    await label_loc.click(timeout=2000)
                     return
             except Exception:
                 pass
-        await locator.click(force=True)
+        await locator.click(force=True, timeout=2500)
 
     async def _resolve_next_button(
         self,
         page: Page,
         plan: FormFillPlan,
         buttons: list[ButtonDescriptor],
-    ) -> tuple[Any | None, bool]:
+    ) -> tuple[Any | None, ButtonDescriptor | None, bool]:
         is_final = plan.is_final_submit
 
-        # 1. Match by explicit button_id selected by Gemini
         if plan.next_button_id:
+            matched_meta = next((b for b in buttons if b.button_id == plan.next_button_id), None)
+            if matched_meta:
+                combined = f"{matched_meta.text} {matched_meta.aria_label}"
+                if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(matched_meta.text):
+                    is_final = True
             by_id = page.locator(f"[data-jh-btn-id='{plan.next_button_id}']").first
             if await by_id.count() > 0:
-                matched_meta = next((b for b in buttons if b.button_id == plan.next_button_id), None)
-                if matched_meta:
-                    combined = f"{matched_meta.text} {matched_meta.aria_label}"
-                    if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(matched_meta.text):
-                        is_final = True
-                return by_id, is_final
+                return by_id, matched_meta, is_final
 
-        # 2. Match from extracted buttons via multilingual Submit / Next regexes
         for b in buttons:
             combined = f"{b.text} {b.aria_label}"
             if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
                 loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
-                if await loc.count() > 0:
-                    return loc, True
+                return (loc if await loc.count() > 0 else None), b, True
         for b in buttons:
             combined = f"{b.text} {b.aria_label}"
             if NEXT_BTN_RE.search(combined):
                 loc = page.locator(f"[data-jh-btn-id='{b.button_id}']").first
-                if await loc.count() > 0:
-                    return loc, False
+                return (loc if await loc.count() > 0 else None), b, False
 
-        # 3. Fallback by text
         if plan.next_button_text:
             by_role = page.get_by_role("button", name=plan.next_button_text, exact=False).first
             if await by_role.count() > 0:
-                return by_role, is_final
+                return by_role, None, is_final
 
-        return None, is_final
+        return None, None, is_final
+
+    def _try_deterministic_plan(
+        self,
+        fields: list[FormFieldDescriptor],
+        buttons: list[ButtonDescriptor],
+        validation_errors: list[str],
+    ) -> FormFillPlan | None:
+        """Zero-LLM fast-path for prefilled Contact Info, CV upload, and Review steps."""
+        if validation_errors or not buttons:
+            return None
+
+        target_btn: ButtonDescriptor | None = None
+        is_final = False
+        for b in buttons:
+            combined = f"{b.text} {b.aria_label}"
+            if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
+                target_btn = b
+                is_final = True
+                break
+        if target_btn is None:
+            for b in buttons:
+                combined = f"{b.text} {b.aria_label}"
+                if NEXT_BTN_RE.search(combined):
+                    target_btn = b
+                    is_final = False
+                    break
+        if target_btn is None:
+            return None
+
+        placeholder_select = re.compile(r"^(select|choose|selecta[tț]i|alege[tț]i|--)", re.I)
+        p = self.candidate_kb.personal
+        actions: list[FieldAction] = []
+
+        for f in fields:
+            lbl_l = f"{f.label} {f.name} {f.placeholder}".lower()
+
+            if f.input_type == "file":
+                if any(k in lbl_l for k in ("cover", "scrisoare", "motiva")):
+                    if f.required:
+                        return None
+                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                else:
+                    actions.append(FieldAction(field_id=f.field_id, action="upload_cv"))
+                continue
+
+            if f.input_type in {"radio", "checkbox"}:
+                if f.checked:
+                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                    continue
+                if not f.required:
+                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                    continue
+                return None
+
+            if f.tag == "select":
+                if f.current_value and not placeholder_select.match(f.current_value.strip()):
+                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                    continue
+                if not f.required:
+                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                    continue
+                return None
+
+            # Text / email / tel / number / textarea
+            if f.current_value.strip():
+                actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                continue
+            if not f.required:
+                actions.append(FieldAction(field_id=f.field_id, action="skip"))
+                continue
+
+            # Deterministic personal / standard KB match for empty required inputs
+            val: str | None = None
+            if "email" in lbl_l or f.input_type == "email":
+                val = p.email
+            elif any(k in lbl_l for k in ("phone", "telefon", "mobil")) or f.input_type == "tel":
+                val = p.phone
+            elif any(k in lbl_l for k in ("first name", "prenume")):
+                val = p.first_name
+            elif any(k in lbl_l for k in ("last name", "nume de familie")):
+                val = p.last_name
+            elif any(k in lbl_l for k in ("city", "oraș", "oras")):
+                val = p.city
+            elif "linkedin" in lbl_l:
+                val = p.linkedin_url
+            elif "github" in lbl_l:
+                val = p.github_url
+            else:
+                val = self.candidate_kb.lookup_standard_answer(f.label)
+
+            if not val:
+                return None
+            actions.append(FieldAction(field_id=f.field_id, action="fill", value=val))
+
+        return FormFillPlan(
+            actions=actions,
+            next_button_id=target_btn.button_id,
+            next_button_text=target_btn.text or target_btn.aria_label,
+            is_final_submit=is_final,
+        )
 
     def _build_fill_plan(
         self,
@@ -619,26 +773,9 @@ class AdaptiveDOMFormAgent:
         validation_errors: list[str],
         cv_summary_text: str,
     ) -> FormFillPlan:
-        # Fast-path: 0 editable fields on a Review/Submit confirmation step
-        if not fields and buttons:
-            for b in buttons:
-                combined = f"{b.text} {b.aria_label}"
-                if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
-                    return FormFillPlan(
-                        actions=[],
-                        next_button_id=b.button_id,
-                        next_button_text=b.text or b.aria_label,
-                        is_final_submit=True,
-                    )
-            for b in buttons:
-                combined = f"{b.text} {b.aria_label}"
-                if NEXT_BTN_RE.search(combined):
-                    return FormFillPlan(
-                        actions=[],
-                        next_button_id=b.button_id,
-                        next_button_text=b.text or b.aria_label,
-                        is_final_submit=False,
-                    )
+        fast = self._try_deterministic_plan(fields, buttons, validation_errors)
+        if fast is not None:
+            return fast
 
         payload = {
             "company": company,

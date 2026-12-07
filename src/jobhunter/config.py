@@ -109,10 +109,10 @@ class Settings(BaseSettings):
     dry_run: bool = True
     daily_application_cap: int = 15
     min_fit_score: int = 70
-    min_action_delay_sec: float = 3.0
-    max_action_delay_sec: float = 9.0
-    min_between_apps_sec: int = 90
-    max_between_apps_sec: int = 240
+    min_action_delay_sec: float = 0.9
+    max_action_delay_sec: float = 2.2
+    min_between_apps_sec: int = 12
+    max_between_apps_sec: int = 25
     browser_user_data_dir: Path = Path("data/browser_profile")
     headless: bool = False
 

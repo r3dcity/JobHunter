@@ -1,4 +1,4 @@
-"""Tests for .docx Master CV parsing, Gemini tailoring, and factuality verification."""
+"""Tests for .docx Master CV parsing (paragraphs + tables), Gemini keyword tailoring, and verification."""
 
 from __future__ import annotations
 
@@ -32,9 +32,9 @@ def _build_sample_cv(path: Path) -> Path:
     doc.add_paragraph("Alex Candidate")
     doc.add_paragraph("alex@example.com | San Francisco, CA")
     doc.add_paragraph("Professional Summary")
-    doc.add_paragraph("Backend engineer building reliable Python services.")
+    doc.add_paragraph("Backend engineer building reliable Java and Python services.")
     doc.add_paragraph("Technical Skills")
-    doc.add_paragraph("Python, SQL, Docker, FastAPI")
+    doc.add_paragraph("Java, Python, SQL, Docker, FastAPI")
     doc.add_paragraph("Work Experience")
     doc.add_paragraph("Acme Corp — Senior Software Engineer (2022 - 2026)")
     doc.add_paragraph("- Built distributed ETL pipelines in Python processing 5M events/day.")
@@ -49,8 +49,8 @@ def test_parse_docx_protects_header_employers_and_education(tmp_path: Path) -> N
     parsed = parse_docx_cv(cv_path)
 
     editable_texts = [b.text for b in parsed.blocks]
-    assert "Backend engineer building reliable Python services." in editable_texts
-    assert "Python, SQL, Docker, FastAPI" in editable_texts
+    assert "Backend engineer building reliable Java and Python services." in editable_texts
+    assert "Java, Python, SQL, Docker, FastAPI" in editable_texts
     assert "- Built distributed ETL pipelines in Python processing 5M events/day." in editable_texts
 
     # Protected lines must NOT be editable
@@ -59,44 +59,65 @@ def test_parse_docx_protects_header_employers_and_education(tmp_path: Path) -> N
     assert "B.S. Computer Science, State University (2018)" in parsed.protected_lines
 
 
-def test_verifier_rejects_invented_years_and_protected_indices(tmp_path: Path) -> None:
+def test_parse_docx_extracts_blocks_inside_word_tables(tmp_path: Path) -> None:
+    doc = Document()
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).paragraphs[0].text = "Alex Candidate"
+    table.cell(0, 1).paragraphs[0].text = "Competențe"
+    table.cell(0, 1).add_paragraph("Java, Spring, SQL")
+    table.cell(1, 0).paragraphs[0].text = "Experiență profesională"
+    table.cell(1, 0).add_paragraph("Endava — Java Developer (2021 - Prezent)")
+    table.cell(1, 0).add_paragraph("Developed high-throughput REST APIs and background workers for banking clients.")
+    cv_path = tmp_path / "table_cv.docx"
+    doc.save(str(cv_path))
+
+    parsed = parse_docx_cv(cv_path)
+    editable_texts = [b.text for b in parsed.blocks]
+    assert "Java, Spring, SQL" in editable_texts
+    assert (
+        "Developed high-throughput REST APIs and background workers for banking clients."
+        in editable_texts
+    )
+    assert "Endava — Java Developer (2021 - Prezent)" in parsed.protected_lines
+
+
+def test_verifier_rejects_invented_years_and_protected_blocks(tmp_path: Path) -> None:
     cv_path = _build_sample_cv(tmp_path / "master.docx")
     parsed = parse_docx_cv(cv_path)
-    summary_idx = next(b.paragraph_index for b in parsed.blocks if b.section == "summary")
+    summary_id = next(b.block_id for b in parsed.blocks if b.section == "summary")
 
     result = verify_tailored_replacements(
         parsed,
         {
-            0: "Fake Name",  # Protected header index
-            summary_idx: "Engineer since 1999 building Python APIs.",  # Invented year 1999
+            "p:0": "Fake Name",
+            summary_id: "Engineer since 1999 building Python APIs.",
         },
     )
     assert not result.passed
-    assert 0 in result.rejected_indices
-    assert summary_idx in result.rejected_indices
+    assert "p:0" in result.rejected_ids
+    assert summary_id in result.rejected_ids
 
 
-def test_tailor_service_applies_safe_edits_in_place(tmp_path: Path) -> None:
+def test_tailor_service_applies_keyword_edits_in_place(tmp_path: Path) -> None:
     cv_path = _build_sample_cv(tmp_path / "master.docx")
     parsed = parse_docx_cv(cv_path)
-    summary_idx = next(b.paragraph_index for b in parsed.blocks if b.section == "summary")
+    summary_id = next(b.block_id for b in parsed.blocks if b.section == "summary")
 
     plan = TailorPlan(
         fit_score=88,
-        fit_reasoning="Strong Python and ETL match.",
-        keywords_emphasized=["FastAPI", "ETL"],
+        fit_reasoning="Strong Java & FastAPI match.",
+        keywords_emphasized=["Spring Boot", "Microservices"],
         edits=[
             ParagraphEdit(
-                paragraph_index=summary_idx,
-                new_text="Backend engineer specializing in high-throughput Python & FastAPI services.",
+                block_id=summary_id,
+                new_text="Backend engineer specializing in Spring Boot microservices and FastAPI.",
             ),
-            # Attempted bad edit on protected index 0 should be filtered out
-            ParagraphEdit(paragraph_index=0, new_text="Hacked Name"),
+            ParagraphEdit(block_id="p:0", new_text="Hacked Name"),
         ],
     )
     service = CVTailorService(
         llm=FakeLLM(plan),
-        candidate_kb=CandidateKB(approved_skills=["Python", "FastAPI", "Docker"]),
+        candidate_kb=CandidateKB(approved_skills=["Java", "Spring Boot", "FastAPI"]),
         output_dir=tmp_path / "out",
     )
     artifact = service.tailor_for_job(
@@ -104,13 +125,13 @@ def test_tailor_service_applies_safe_edits_in_place(tmp_path: Path) -> None:
         job_id="12345",
         company="Stripe",
         role_title="Backend Engineer",
-        job_description="Looking for Python and FastAPI backend engineers.",
+        job_description="Looking for Spring Boot microservices engineers.",
         render_pdf=False,
         parsed_cv=parsed,
     )
 
     assert artifact.fit_score == 88
-    assert len(artifact.warnings) == 1  # Protected index 0 rejected
+    assert len(artifact.warnings) == 1
     out_doc = Document(str(artifact.docx_path))
     assert out_doc.paragraphs[0].text == "Alex Candidate"
-    assert "FastAPI" in out_doc.paragraphs[summary_idx].text
+    assert "Spring Boot microservices" in out_doc.paragraphs[3].text

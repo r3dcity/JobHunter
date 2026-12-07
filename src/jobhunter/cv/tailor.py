@@ -1,4 +1,4 @@
-"""Gemini-powered CV tailoring service grounded strictly in the Master .docx CV."""
+"""Gemini-powered ATS keyword CV tailoring service grounded in the Master .docx CV."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ class StructuredLLM(Protocol):
 
 
 class ParagraphEdit(BaseModel):
-    paragraph_index: int
+    block_id: str
     new_text: str
 
 
@@ -52,16 +52,22 @@ class TailoredCVArtifact:
     warnings: list[str]
 
 
-SYSTEM_INSTRUCTION = """You are an expert technical recruiter and ATS resume editor.
-Your job is to score how well a candidate's CV matches a Job Description and propose targeted,
-honest edits to specific editable paragraphs (Summary, Skills, Experience/Project bullets).
+SYSTEM_INSTRUCTION = """You are an elite ATS Resume Keyword Optimizer and Technical Recruiter.
+Your mission is to score fit (0-100) and ACTIVELY ADAPT the candidate's CV blocks so the resume's
+terminology, skills, and phrasing mirror the target Job Description's exact keywords.
 
-STRICT RULES:
-1. NEVER fabricate employers, job titles, dates, degrees, metrics, or skills not supported by the CV or Approved Skills list.
-2. Only edit paragraph indices explicitly listed in `editable_blocks`.
-3. Keep each edited paragraph roughly the same length as the original (never exceed +30% length) so page count stays compact.
-4. Preserve bullet prefixes if the original paragraph starts with a bullet character.
-5. Prioritize aligning phrasing and skill ordering with the Job Description's exact terminology.
+HOW TO ADAPT THE CV:
+1. Extract the top 8-15 critical technical keywords, frameworks, architectures, tools, and domain phrases from the Job Description into `keywords_emphasized`.
+2. ACTIVELY REPLACE & INJECT KEYWORDS across the provided `editable_blocks`:
+   - `summary` blocks: Rewrite to mirror the target role title and weave in the Job Description's primary technologies, architecture patterns, and domain keywords.
+   - `skills` blocks: Reorder skills so the Job Description's required technologies appear FIRST, and replace low-relevance tools or generic terms with the exact matching keywords/synonyms from the Job Description that fit the candidate's stack (keep any "Category: ..." prefix structure intact).
+   - `experience` & `projects` blocks: Rewrite bullets/sentences to replace generic terms or equivalent phrasing with the EXACT keywords from the Job Description (for example, replacing generic "backend APIs / messaging / deployments / databases" with the JD's exact terms like "RESTful microservices", "event-driven pipelines", "CI/CD", etc. where consistent with the work described).
+3. GUARDRAILS:
+   - Only edit `block_id` values present in `editable_blocks`.
+   - NEVER invent fake employers, job titles, employment calendar years (like 2021, 2024), or university degrees, and do NOT claim completely unrelated domains (e.g., do not claim fluent German or iOS Swift if nowhere in the CV/KB).
+   - Keep each edited block similar in length to the original (-15% to +35%) so page count does not expand.
+   - If the original `text` starts with a bullet character (`-`, `•`, `*`), keep that same leading bullet character. If it has NO leading bullet character (Word XML list), do NOT add a leading `-` or `•`.
+   - Whenever `editable_blocks` is non-empty, you MUST return concrete keyword-adapting `edits` covering Summary, Skills, and the most relevant Experience bullets—NEVER return an empty `edits` array!
 """
 
 
@@ -71,7 +77,7 @@ def _safe_filename(text: str, max_len: int = 40) -> str:
 
 
 class CVTailorService:
-    """Scores fit, tailors the Master .docx CV via Gemini, verifies facts, and renders PDF."""
+    """Scores fit, adapts CV keywords to the JD via Gemini, verifies guardrails, and renders PDF."""
 
     def __init__(
         self,
@@ -84,7 +90,19 @@ class CVTailorService:
         self.candidate_kb = candidate_kb
         self.output_dir = output_dir
         self.max_pages = max_pages
+        self._cached_master_pages: dict[str, int] = {}
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _get_allowed_max_pages(self, master_docx_path: Path) -> int:
+        key = str(master_docx_path.resolve())
+        if key not in self._cached_master_pages:
+            try:
+                master_pdf = convert_docx_to_pdf(master_docx_path, self.output_dir)
+                _, master_pages = verify_pdf_page_count(master_pdf, max_pages=99)
+                self._cached_master_pages[key] = max(self.max_pages, master_pages)
+            except Exception:
+                self._cached_master_pages[key] = self.max_pages
+        return self._cached_master_pages[key]
 
     def tailor_for_job(
         self,
@@ -98,18 +116,19 @@ class CVTailorService:
         parsed_cv: ParsedCV | None = None,
     ) -> TailoredCVArtifact:
         cv = parsed_cv or parse_docx_cv(master_docx_path)
+        logger.debug("Parsed Master CV into %d editable block(s).", len(cv.blocks))
 
         payload = {
             "company": company,
             "role_title": role_title,
-            "job_description": job_description[:8000],
-            "approved_skills": self.candidate_kb.approved_skills,
+            "job_description": job_description[:7000],
+            "candidate_approved_skills": self.candidate_kb.approved_skills,
             "editable_blocks": [b.model_dump() for b in cv.blocks],
         }
         prompt = (
-            "Analyze the Job Description against the candidate's editable CV blocks and return "
-            "a JSON TailorPlan:\n"
-            + json.dumps(payload, indent=2)
+            "Adapt the candidate's CV blocks by replacing/aligning keywords to match this "
+            "Job Description and return a JSON TailorPlan:\n"
+            + json.dumps(payload, indent=2, ensure_ascii=False)
         )
 
         plan = self.llm.generate_json(
@@ -119,13 +138,27 @@ class CVTailorService:
         )
         assert isinstance(plan, TailorPlan)
 
-        proposed = {edit.paragraph_index: edit.new_text for edit in plan.edits}
-        verification = verify_tailored_replacements(cv, proposed)
-        safe_replacements = {
-            idx: txt
-            for idx, txt in proposed.items()
-            if idx not in set(verification.rejected_indices)
+        proposed = {
+            edit.block_id: edit.new_text
+            for edit in plan.edits
+            if edit.new_text.strip()
         }
+        verification = verify_tailored_replacements(cv, proposed)
+        rejected = set(verification.rejected_ids)
+        safe_replacements = {
+            bid: txt for bid, txt in proposed.items() if bid not in rejected
+        }
+
+        logger.info(
+            "CV Tailoring for %s: adapted %d/%d blocks (fit_score=%d, keywords: %s)",
+            company,
+            len(safe_replacements),
+            len(cv.blocks),
+            plan.fit_score,
+            ", ".join(plan.keywords_emphasized[:8]) or "none",
+        )
+        for w in verification.warnings:
+            logger.debug("CV verifier note: %s", w)
 
         stem = f"{_safe_filename(company)}_{_safe_filename(role_title)}_{_safe_filename(job_id, 20)}"
         out_docx = self.output_dir / f"{stem}.docx"
@@ -136,17 +169,24 @@ class CVTailorService:
         warnings = list(verification.warnings)
 
         if render_pdf:
+            allowed_pages = self._get_allowed_max_pages(master_docx_path)
             try:
                 pdf_path = convert_docx_to_pdf(out_docx, self.output_dir)
-                within_limit, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
+                within_limit, page_count = verify_pdf_page_count(pdf_path, max_pages=allowed_pages)
                 if not within_limit:
                     warnings.append(
-                        f"Tailored PDF exceeded {self.max_pages} pages ({page_count}); "
-                        "falling back to unmodified Master CV."
+                        f"Tailored PDF exceeded {allowed_pages} pages ({page_count}); "
+                        "keeping only Summary & Skills adaptations."
                     )
-                    apply_edits_to_docx(master_docx_path, out_docx, {})
+                    compact_ids = {
+                        b.block_id for b in cv.blocks if b.section in {"summary", "skills"}
+                    }
+                    compact_edits = {
+                        bid: txt for bid, txt in safe_replacements.items() if bid in compact_ids
+                    }
+                    apply_edits_to_docx(master_docx_path, out_docx, compact_edits)
                     pdf_path = convert_docx_to_pdf(out_docx, self.output_dir)
-                    _, page_count = verify_pdf_page_count(pdf_path, max_pages=self.max_pages)
+                    _, page_count = verify_pdf_page_count(pdf_path, max_pages=allowed_pages)
             except RuntimeError as exc:
                 logger.warning(
                     "%s Falling back to attaching tailored .docx directly (%s).",
