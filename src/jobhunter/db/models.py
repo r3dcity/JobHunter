@@ -199,3 +199,49 @@ class FitTrainingSample(Base):
     stage1_features_json: Mapped[str] = mapped_column(Text, default="{}")
     laya_raw_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class QAMemory(Base):
+    """Self-learning canonical Q&A cache for screening questions across ATS portals."""
+
+    __tablename__ = "qa_memory"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    question_norm: Mapped[str] = mapped_column(String(256), unique=True, index=True)
+    question_raw: Mapped[str] = mapped_column(Text, default="")
+    input_kind: Mapped[str] = mapped_column(String(32), default="text")
+    answer: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(32), default="llm")  # kb | user | llm
+    use_count: Mapped[int] = mapped_column(Integer, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class FitScoreCache(Base):
+    """Caches candidate-job fit evaluations keyed by (JD hash, CV checksum, mode)."""
+
+    __tablename__ = "fit_score_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    fit_score: Mapped[int] = mapped_column(Integer, default=0)
+    eligible: Mapped[bool] = mapped_column(Boolean, default=True)
+    source: Mapped[str] = mapped_column(String(64), default="hybrid_laya")
+    reasoning: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LLMUsageLog(Base):
+    """Tracks cloud LLM calls vs locally-resolved operations for cost visibility."""
+
+    __tablename__ = "llm_usage_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    component: Mapped[str] = mapped_column(String(64), index=True)  # form_agent | fit | cv_tailor | gmail | vision
+    provider: Mapped[str] = mapped_column(String(32), index=True)  # local_rule | local_laya | local_llm | gemini
+    model: Mapped[str] = mapped_column(String(128), default="")
+    prompt_chars: Mapped[int] = mapped_column(Integer, default=0)
+    response_chars: Mapped[int] = mapped_column(Integer, default=0)
+    saved_locally: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+

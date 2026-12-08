@@ -54,12 +54,18 @@ class HybridFitEngine:
         mode: str = "hybrid_laya",
         escalate_to_gemini: bool = True,
         calibration_path: Path | None = None,
+        min_fit_score: int = 70,
+        escalation_margin: int = 5,
+        repo: Any | None = None,
     ) -> None:
         self.candidate_kb = candidate_kb
         self.laya = laya_decider
         self.gemini_scorer = gemini_scorer
         self.mode = mode.strip().lower()
         self.escalate_to_gemini = escalate_to_gemini
+        self.min_fit_score = min_fit_score
+        self.escalation_margin = max(0, int(escalation_margin))
+        self.repo = repo
         self.weights = dict(DEFAULT_WEIGHTS)
         if calibration_path and calibration_path.exists():
             self._load_weights(calibration_path)
@@ -75,6 +81,39 @@ class HybridFitEngine:
                 logger.info("Loaded calibrated fit ensemble weights from %s", path)
         except Exception as exc:
             logger.debug("Could not load fit weights from %s: %s", path, exc)
+
+    def _cache_key(self, role_title: str, job_description: str, cv_text: str) -> str:
+        import hashlib
+
+        raw = f"{self.mode}|{role_title.strip().lower()}|{job_description[:3000]}|{cv_text[:1500]}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
+
+    def _record_local_save(self, provider: str, model: str = "") -> None:
+        if self.repo is None:
+            return
+        try:
+            self.repo.record_llm_usage(
+                component="fit",
+                provider=provider,
+                model=model,
+                saved_locally=True,
+            )
+        except Exception:
+            pass
+
+    def _save_cache(self, cache_key: str, decision: FitDecision) -> None:
+        if self.repo is None:
+            return
+        try:
+            self.repo.save_fit_score_cache(
+                cache_key=cache_key,
+                fit_score=decision.fit_score,
+                eligible=decision.eligible,
+                source=decision.source,
+                reasoning=decision.reasoning,
+            )
+        except Exception:
+            pass
 
     def score_job(
         self,
@@ -92,6 +131,7 @@ class HybridFitEngine:
             candidate_kb=self.candidate_kb,
         )
         if not s1.eligible:
+            self._record_local_save("local_rule", "stage1_veto")
             return FitDecision(
                 fit_score=0,
                 reasoning=f"Stage-1 veto: {s1.disqualifier_reason}",
@@ -102,10 +142,29 @@ class HybridFitEngine:
                 missing_skills=s1.missing_skills,
             )
 
+        # Stage 1.5: Exact fit-score cache lookup (eliminates repeat scoring across overlapping profiles)
+        cache_key = self._cache_key(role_title, job_description, cv_text)
+        if self.repo is not None:
+            try:
+                cached = self.repo.get_fit_score_cache(cache_key)
+                if cached is not None:
+                    self._record_local_save("local_rule", "fit_cache")
+                    return FitDecision(
+                        fit_score=int(cached.fit_score),
+                        reasoning=f"[Cached] {cached.reasoning}",
+                        eligible=bool(cached.eligible),
+                        source=f"cached_{cached.source}",
+                        stage1=s1,
+                        matched_skills=s1.matched_skills,
+                        missing_skills=s1.missing_skills,
+                    )
+            except Exception:
+                pass
+
         # Pure Gemini mode if explicitly requested
         if self.mode == "gemini" and self.gemini_scorer is not None:
             g_score, g_reason = self.gemini_scorer(company, role_title, job_description, cv_text)
-            return FitDecision(
+            dec = FitDecision(
                 fit_score=g_score,
                 reasoning=g_reason,
                 eligible=True,
@@ -115,6 +174,8 @@ class HybridFitEngine:
                 matched_skills=s1.matched_skills,
                 missing_skills=s1.missing_skills,
             )
+            self._save_cache(cache_key, dec)
+            return dec
 
         # Stage 2/3: Laya System-1 typed decision forward pass (fast CPU encoder)
         laya_res: LayaJobFitDecision | None = None
@@ -135,7 +196,8 @@ class HybridFitEngine:
         if laya_res is not None and laya_res.available:
             # Hard-blocker noul veto from Laya
             if laya_res.no_hard_blocker_prob < 0.25:
-                return FitDecision(
+                self._record_local_save("local_laya", getattr(self.laya, "model_name", "laya"))
+                dec = FitDecision(
                     fit_score=10,
                     reasoning=(
                         f"Laya hard-blocker gate failed (P(eligible)={laya_res.no_hard_blocker_prob:.2f}); "
@@ -148,6 +210,8 @@ class HybridFitEngine:
                     matched_skills=s1.matched_skills,
                     missing_skills=s1.missing_skills,
                 )
+                self._save_cache(cache_key, dec)
+                return dec
 
             if self.mode == "laya_only":
                 prob = 0.65 * laya_res.apply_prob + 0.35 * laya_res.stack_score_norm
@@ -173,8 +237,12 @@ class HybridFitEngine:
                 f"matched=[{matched_str}], missing=[{missing_str}])"
             )
 
-            # System-2 Cascade: only call Gemini when Laya is uncertain / borderline
-            is_borderline = laya_res.route == "review" or (45 <= score <= 76)
+            # System-2 Cascade: ONLY escalate when score is right on the threshold boundary (min_fit_score ± margin)
+            low_band = self.min_fit_score - self.escalation_margin
+            high_band = self.min_fit_score + self.escalation_margin
+            is_borderline = (low_band <= score <= high_band) and (
+                laya_res.route == "review" or self.escalation_margin > 0
+            )
             if (
                 self.mode == "hybrid_laya"
                 and self.escalate_to_gemini
@@ -183,7 +251,7 @@ class HybridFitEngine:
             ):
                 g_score, g_reason = self.gemini_scorer(company, role_title, job_description, cv_text)
                 blended = int(round(0.40 * score + 0.60 * g_score))
-                return FitDecision(
+                dec = FitDecision(
                     fit_score=blended,
                     reasoning=f"[System-2 Escalated] {g_reason} | {reason}",
                     eligible=True,
@@ -194,8 +262,11 @@ class HybridFitEngine:
                     matched_skills=s1.matched_skills,
                     missing_skills=s1.missing_skills,
                 )
+                self._save_cache(cache_key, dec)
+                return dec
 
-            return FitDecision(
+            self._record_local_save("local_laya", getattr(self.laya, "model_name", "laya"))
+            dec = FitDecision(
                 fit_score=score,
                 reasoning=reason,
                 eligible=True,
@@ -205,11 +276,13 @@ class HybridFitEngine:
                 matched_skills=s1.matched_skills,
                 missing_skills=s1.missing_skills,
             )
+            self._save_cache(cache_key, dec)
+            return dec
 
         # Graceful fallback when `laya` package is not installed yet
         if self.gemini_scorer is not None:
             g_score, g_reason = self.gemini_scorer(company, role_title, job_description, cv_text)
-            return FitDecision(
+            dec = FitDecision(
                 fit_score=g_score,
                 reasoning=f"[Gemini fallback] {g_reason}",
                 eligible=True,
@@ -219,10 +292,13 @@ class HybridFitEngine:
                 matched_skills=s1.matched_skills,
                 missing_skills=s1.missing_skills,
             )
+            self._save_cache(cache_key, dec)
+            return dec
 
         # Pure Stage-1 lexical fallback (0 external deps)
+        self._record_local_save("local_rule", "stage1_lexical")
         score = int(round((0.65 * s1.skill_recall + 0.35 * s1.lexical_cosine) * 100))
-        return FitDecision(
+        dec = FitDecision(
             fit_score=score,
             reasoning=f"Lexical skill recall={s1.skill_recall:.2f}, cosine={s1.lexical_cosine:.2f}",
             eligible=True,
@@ -231,3 +307,5 @@ class HybridFitEngine:
             matched_skills=s1.matched_skills,
             missing_skills=s1.missing_skills,
         )
+        self._save_cache(cache_key, dec)
+        return dec

@@ -92,11 +92,11 @@ class JobHunterRunner:
                 )
 
     async def _run_gmail_once(self) -> None:
-        from jobhunter.main import poll_gmail
+        from jobhunter.main import _poll_gmail_once
 
         try:
             self.telemetry.emit_action("Polling Gmail for recruiter & ATS replies", phase="polling_gmail")
-            await asyncio.to_thread(poll_gmail)
+            await asyncio.to_thread(_poll_gmail_once, self.settings)
             self.telemetry.publish_stats()
         except asyncio.CancelledError:
             raise

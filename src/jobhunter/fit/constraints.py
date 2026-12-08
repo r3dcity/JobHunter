@@ -193,8 +193,10 @@ def evaluate_stage1_constraints(
     )
 
     cand_yoe = candidate_kb.preferences.total_years_experience
-    yoe_matches = [int(m.group(1)) for m in YOE_PATTERN.finditer(job_description[:4500])]
-    required_yoe = min(yoe_matches) if yoe_matches else None
+    from jobhunter.matching.experience_matcher import extract_explicit_yoe_range
+
+    req_min, _req_max = extract_explicit_yoe_range(job_description[:4500])
+    required_yoe = int(round(req_min)) if req_min is not None else None
     yoe_veto = ""
     if (
         cand_yoe > 0

@@ -146,10 +146,16 @@ class GmailWatcher:
             received_at = datetime.now(timezone.utc)
 
         body_text = _decode_body(payload)
+        mail_headers = {
+            "list-unsubscribe": _header(headers, "List-Unsubscribe"),
+            "precedence": _header(headers, "Precedence"),
+            "auto-submitted": _header(headers, "Auto-Submitted"),
+        }
         classification = self.classifier.classify(
             sender=sender,
             subject=subject,
             body_text=body_text,
+            headers=mail_headers,
         )
 
         thread_id = msg.get("threadId", gmail_message_id)

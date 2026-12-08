@@ -14,31 +14,6 @@ FRAME_SNAPSHOT_JS = """
 ({ scopeToModal, framePrefix }) => {
   const clean = (v) => String(v || '').replace(/\\s+/g, ' ').trim();
 
-  const getModalRoot = () => {
-    const shadowHost = document.querySelector('[data-testid="interop-shadowdom"]');
-    if (shadowHost && shadowHost.shadowRoot) {
-      const sDialog = shadowHost.shadowRoot.querySelector('[role="dialog"], [role="alertdialog"]');
-      if (sDialog) {
-        const r = sDialog.getBoundingClientRect();
-        if (r.width >= 100 && r.height >= 100) return sDialog;
-      }
-    }
-    const classicModal =
-      document.querySelector('.artdeco-modal.jobs-easy-apply-modal') ||
-      document.querySelector('[class*="jobs-easy-apply-modal"]') ||
-      document.querySelector('.artdeco-modal[role="dialog"]') ||
-      document.querySelector('[role="dialog"]');
-    return classicModal || null;
-  };
-
-  let rootContainer = document;
-  if (scopeToModal) {
-    rootContainer = getModalRoot();
-    if (!rootContainer) {
-      return { modal_found: false, fields: [], buttons: [], errors: [] };
-    }
-  }
-
   const queryAllDeep = (root, selector) => {
     const out = [];
     const seen = new Set();
@@ -57,6 +32,67 @@ FRAME_SNAPSHOT_JS = """
     visit(root);
     return out;
   };
+
+  const getModalRoot = () => {
+    const dialogSelectors = [
+      '.artdeco-modal.jobs-easy-apply-modal',
+      '[class*="jobs-easy-apply-modal"]',
+      '[data-sdui-component*="apply" i]',
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '.artdeco-modal',
+    ].join(', ');
+
+    const candidates = [];
+    // Scan every open shadow root (not just the first interop-shadowdom) + light DOM
+    for (const el of queryAllDeep(document, dialogSelectors)) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 200 || r.height < 140) continue;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) {
+        continue;
+      }
+      const interactiveCount = queryAllDeep(
+        el,
+        'input:not([type="hidden"]), textarea, select, button, [role="combobox"], [role="radio"], [role="checkbox"]'
+      ).length;
+      const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+      const txt = clean(el.innerText || el.textContent).toLowerCase();
+      let score = interactiveCount * 10;
+      if (cls.includes('easy-apply') || cls.includes('jobs-easy-apply')) score += 100;
+      if (/(apply|aplic|next|înainte|review|verificare|submit|trimite|resume|cv)/i.test(txt)) score += 30;
+      if (interactiveCount > 0) {
+        candidates.push({ el, score, area: r.width * r.height });
+      }
+    }
+
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => (b.score - a.score) || (b.area - a.area));
+      return candidates[0].el;
+    }
+
+    // Full-page SDUI Easy Apply route fallback (/jobs/view/.../apply/ or openSDUIApplyFlow=true)
+    const href = String(window.location.href || '');
+    if (/(\\/apply\\/|openSDUIApplyFlow=true)/i.test(href)) {
+      const mainEl = document.querySelector('main') || document.body;
+      if (mainEl) {
+        const inputs = queryAllDeep(
+          mainEl,
+          'input:not([type="hidden"]):not([type="search"]), textarea, select, [role="combobox"]'
+        );
+        if (inputs.length > 0) return mainEl;
+      }
+    }
+    return null;
+  };
+
+  let rootContainer = document;
+  if (scopeToModal) {
+    rootContainer = getModalRoot();
+    if (!rootContainer) {
+      return { modal_found: false, fields: [], buttons: [], errors: [] };
+    }
+  }
 
   const findLabelForControl = (el) => {
     const rootNode = el.getRootNode && el.getRootNode();
@@ -297,11 +333,58 @@ async def extract_multiframe_snapshot(
         raw = await page.main_frame.evaluate(
             FRAME_SNAPSHOT_JS, {"scopeToModal": True, "framePrefix": "f0_"}
         )
+        if raw.get("modal_found"):
+            return MultiFrameSnapshot(
+                modal_found=True,
+                fields=raw.get("fields", []),
+                buttons=raw.get("buttons", []),
+                errors=raw.get("errors", []),
+                frame_by_prefix={"f0_": page.main_frame},
+            )
+        # Fallback: inspect child iframes (LinkedIn SDUI / embedded Easy Apply iframes)
+        for idx, frame in enumerate(page.frames):
+            if frame == page.main_frame:
+                continue
+            url_l = (frame.url or "").lower()
+            if any(
+                skip in url_l
+                for skip in ("recaptcha", "hcaptcha", "turnstile", "doubleclick", "googletagmanager")
+            ):
+                continue
+            prefix = f"f{idx}_"
+            try:
+                f_raw = await frame.evaluate(
+                    FRAME_SNAPSHOT_JS, {"scopeToModal": True, "framePrefix": prefix}
+                )
+                if f_raw.get("modal_found") and (f_raw.get("fields") or f_raw.get("buttons")):
+                    return MultiFrameSnapshot(
+                        modal_found=True,
+                        fields=f_raw.get("fields", []),
+                        buttons=f_raw.get("buttons", []),
+                        errors=f_raw.get("errors", []),
+                        frame_by_prefix={prefix: frame},
+                    )
+                # If the iframe itself is an apply flow document, scan it unscoped
+                if any(k in url_l for k in ("apply", "easyapply", "sdui", "linkedin.com/jobs")):
+                    f_full = await frame.evaluate(
+                        FRAME_SNAPSHOT_JS, {"scopeToModal": False, "framePrefix": prefix}
+                    )
+                    if f_full.get("fields") or f_full.get("buttons"):
+                        return MultiFrameSnapshot(
+                            modal_found=True,
+                            fields=f_full.get("fields", []),
+                            buttons=f_full.get("buttons", []),
+                            errors=f_full.get("errors", []),
+                            frame_by_prefix={prefix: frame},
+                        )
+            except Exception as exc:
+                logger.debug("Skipping modal iframe %d (%s): %s", idx, frame.url, exc)
+                continue
         return MultiFrameSnapshot(
-            modal_found=bool(raw.get("modal_found")),
-            fields=raw.get("fields", []),
-            buttons=raw.get("buttons", []),
-            errors=raw.get("errors", []),
+            modal_found=False,
+            fields=[],
+            buttons=[],
+            errors=[],
             frame_by_prefix={"f0_": page.main_frame},
         )
 

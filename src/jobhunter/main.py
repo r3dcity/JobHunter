@@ -45,6 +45,7 @@ from jobhunter.google.cv_fetcher import MasterCVFetcher
 from jobhunter.google.cv_uploader import TailoredCVUploader
 from jobhunter.google.sheets_sync import GoogleSheetsTracker
 from jobhunter.llm.gemini_client import GeminiClient
+from jobhunter.llm.router import LLMRouter
 from jobhunter.matching.experience_matcher import evaluate_static_experience_filter
 from jobhunter.scrapers.ats_feeds import DirectATSScraper
 from jobhunter.scrapers.base import passes_static_filters_discovered
@@ -174,10 +175,18 @@ def _poll_gmail_once(settings: Settings) -> int:
     dashboard_state.set_phase("Polling Gmail", "Checking Gmail inbox for recruiter & ATS responses...")
     try:
         _, _, gmail, tracker = _build_google_clients(settings, repo)
-        llm = GeminiClient(
+        gemini_client = GeminiClient(
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
             thinking_level=settings.gemini_thinking_level,
+        )
+        llm = LLMRouter(
+            gemini=gemini_client,
+            local_base_url=settings.local_llm_base_url,
+            local_model=settings.local_llm_model,
+            local_api_key=settings.local_llm_api_key,
+            repo=repo,
+            default_component="gmail",
         )
         laya_decider = _get_laya_decider(settings) if settings.laya_gmail_enabled else None
         classifier = EmailClassifier(
@@ -293,10 +302,18 @@ async def _run_apply_cycle(
         master_cv = fetcher.sync_master_cv(settings.google_master_cv_file_id)
         parsed_cv = parse_docx_cv(master_cv.local_path)
 
-        llm = GeminiClient(
+        gemini_client = GeminiClient(
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
             thinking_level=settings.gemini_thinking_level,
+        )
+        llm = LLMRouter(
+            gemini=gemini_client,
+            local_base_url=settings.local_llm_base_url,
+            local_model=settings.local_llm_model,
+            local_api_key=settings.local_llm_api_key,
+            repo=repo,
+            default_component="apply_cycle",
         )
         tailor_svc = CVTailorService(
             llm=llm,
@@ -324,6 +341,9 @@ async def _run_apply_cycle(
             mode=settings.fit_engine,
             escalate_to_gemini=settings.laya_escalate_to_gemini,
             calibration_path=settings.data_dir / "fit_calibration.json",
+            min_fit_score=settings.min_fit_score,
+            escalation_margin=settings.laya_escalation_margin,
+            repo=repo,
         )
         uploader = TailoredCVUploader(drive, settings.google_tailored_cv_folder_id)
         alerter = EmailAlerter(
@@ -348,6 +368,7 @@ async def _run_apply_cycle(
             vision_fallback_enabled=settings.vision_fallback_enabled,
             max_vision_calls=settings.max_vision_calls_per_app,
             repo=repo,
+            laya_decider=laya_for_fit,
         )
         ats_router = ExternalATSRouter(candidate_kb=kb, adaptive_agent=adaptive_agent)
         app_executor = UniversalApplicationExecutor(
@@ -1300,6 +1321,25 @@ def calibrate_fit() -> None:
         f"{summary.positive_count} positive) -> saved to {summary.output_path}\n"
         f"  Laya temperatures: {summary.laya_temperatures}\n"
         f"  Ensemble weights:  {summary.ensemble_weights}"
+    )
+
+
+@app.command("llm-stats")
+def llm_stats(
+    days: int = typer.Option(30, "--days", help="Lookback window in days."),
+) -> None:
+    """Show cloud LLM calls vs locally-resolved operations (rules, QAMemory, Laya, local LLM)."""
+    _configure_logging()
+    settings = Settings()
+    settings.ensure_dirs()
+    repo = Repository(settings.database_url)
+    summary = repo.get_llm_usage_summary(recent_days=days)
+    pct = summary["local_ratio"] * 100.0
+    console.print(
+        f"[cyan]LLM Usage Summary (last {days} days):[/cyan]\n"
+        f"  Resolved locally: [green]{summary['local_saved']}[/green] ({pct:.1f}%)\n"
+        f"  Cloud LLM calls:  [yellow]{summary['cloud_calls']}[/yellow]\n"
+        f"  Breakdown:        {summary['by_provider']}"
     )
 
 

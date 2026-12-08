@@ -15,8 +15,11 @@ from jobhunter.db.models import (
     ApplicationStatus,
     Base,
     EmailEvent,
+    FitScoreCache,
     FitTrainingSample,
+    LLMUsageLog,
     MasterCVState,
+    QAMemory,
     SentAlert,
     SystemState,
     TailoredCV,
@@ -552,3 +555,136 @@ class Repository:
             return list(
                 db.scalars(select(FitTrainingSample).order_by(FitTrainingSample.created_at.desc()))
             )
+
+    # --- Q&A Memory Cache ---
+
+    def get_qa_memory(self, question_norm: str) -> QAMemory | None:
+        with self.session() as db:
+            return db.scalar(select(QAMemory).where(QAMemory.question_norm == question_norm))
+
+    def list_qa_memory(self, limit: int = 500) -> list[QAMemory]:
+        with self.session() as db:
+            return list(
+                db.scalars(
+                    select(QAMemory).order_by(QAMemory.use_count.desc()).limit(limit)
+                )
+            )
+
+    def upsert_qa_memory(
+        self,
+        *,
+        question_norm: str,
+        question_raw: str,
+        answer: str,
+        input_kind: str = "text",
+        source: str = "llm",
+    ) -> QAMemory:
+        with self.session() as db:
+            row = db.scalar(select(QAMemory).where(QAMemory.question_norm == question_norm))
+            if row is None:
+                row = QAMemory(
+                    question_norm=question_norm[:256],
+                    question_raw=question_raw[:500],
+                    input_kind=input_kind[:32],
+                    answer=answer[:1000],
+                    source=source[:32],
+                    use_count=1,
+                )
+                db.add(row)
+            else:
+                row.answer = answer[:1000]
+                row.use_count = int(row.use_count or 0) + 1
+                row.updated_at = utcnow()
+            db.commit()
+            db.refresh(row)
+            return row
+
+    # --- Fit Score Cache ---
+
+    def get_fit_score_cache(self, cache_key: str) -> FitScoreCache | None:
+        with self.session() as db:
+            return db.get(FitScoreCache, cache_key)
+
+    def save_fit_score_cache(
+        self,
+        *,
+        cache_key: str,
+        fit_score: int,
+        eligible: bool,
+        source: str,
+        reasoning: str,
+    ) -> None:
+        with self.session() as db:
+            row = db.get(FitScoreCache, cache_key)
+            if row is None:
+                db.add(
+                    FitScoreCache(
+                        cache_key=cache_key[:128],
+                        fit_score=fit_score,
+                        eligible=eligible,
+                        source=source[:64],
+                        reasoning=reasoning[:1000],
+                    )
+                )
+            else:
+                row.fit_score = fit_score
+                row.eligible = eligible
+                row.source = source[:64]
+                row.reasoning = reasoning[:1000]
+            db.commit()
+
+    # --- LLM Usage Ledger ---
+
+    def record_llm_usage(
+        self,
+        *,
+        component: str,
+        provider: str,
+        model: str = "",
+        prompt_chars: int = 0,
+        response_chars: int = 0,
+        saved_locally: bool = False,
+    ) -> None:
+        with self.session() as db:
+            db.add(
+                LLMUsageLog(
+                    component=component[:64],
+                    provider=provider[:32],
+                    model=model[:128],
+                    prompt_chars=prompt_chars,
+                    response_chars=response_chars,
+                    saved_locally=saved_locally,
+                )
+            )
+            db.commit()
+
+    def get_llm_usage_summary(self, recent_days: int = 30) -> dict[str, Any]:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=recent_days)
+        with self.session() as db:
+            rows = db.execute(
+                select(
+                    LLMUsageLog.provider,
+                    LLMUsageLog.saved_locally,
+                    func.count(LLMUsageLog.id),
+                    func.coalesce(func.sum(LLMUsageLog.prompt_chars), 0),
+                )
+                .where(LLMUsageLog.created_at >= cutoff)
+                .group_by(LLMUsageLog.provider, LLMUsageLog.saved_locally)
+            ).all()
+        cloud_calls = 0
+        local_saved = 0
+        by_provider: dict[str, int] = {}
+        for provider, saved_locally, cnt, _chars in rows:
+            by_provider[str(provider)] = by_provider.get(str(provider), 0) + int(cnt)
+            if saved_locally:
+                local_saved += int(cnt)
+            else:
+                cloud_calls += int(cnt)
+        total = cloud_calls + local_saved
+        return {
+            "cloud_calls": cloud_calls,
+            "local_saved": local_saved,
+            "local_ratio": round(local_saved / total, 3) if total else 0.0,
+            "by_provider": by_provider,
+        }
+

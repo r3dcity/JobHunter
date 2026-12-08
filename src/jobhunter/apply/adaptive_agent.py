@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from playwright.async_api import Frame, Page
 from pydantic import BaseModel, Field
 
+from jobhunter.apply.field_resolver import LocalFieldResolver
 from jobhunter.apply.rate_limiter import RateLimiter
 from jobhunter.apply.universal_ui.dom_graph import (
     extract_multiframe_snapshot,
@@ -84,18 +85,79 @@ class ApplyOutcome:
     dry_run: bool = False
     platform: str = "Custom ATS"
     blocker_reason: str = ""
+    blocker_code: str = ""
     drafted_answers: dict[str, str] = field(default_factory=dict)
     screenshot_path: str = ""
 
 
-CAPTCHA_SELECTORS = (
-    "iframe[src*='recaptcha']",
-    "iframe[src*='hcaptcha']",
-    "iframe[src*='turnstile']",
-    "div.g-recaptcha",
-    "div.cf-turnstile",
-    "[data-sitekey]",
-)
+# Interactive (visible) CAPTCHA challenge selectors — intentionally excludes passive v3 [data-sitekey] badges
+INTERACTIVE_CAPTCHA_JS = """
+() => {
+  const isActuallyVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.1) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width >= 100 && r.height >= 45;
+  };
+
+  // 1. Active reCAPTCHA v2 image challenge (bframe) or visible checkbox anchor (exclude invisible badge)
+  for (const fr of document.querySelectorAll("iframe[src*='recaptcha']")) {
+    const src = (fr.getAttribute('src') || '').toLowerCase();
+    if (src.includes('badge') || src.includes('size=invisible')) continue;
+    if (src.includes('bframe') && isActuallyVisible(fr)) {
+      return 'reCAPTCHA interactive challenge';
+    }
+    if (src.includes('anchor') && isActuallyVisible(fr)) {
+      const r = fr.getBoundingClientRect();
+      // Visible checkbox widget is ~304x78; tiny or offscreen badges are ignored
+      if (r.width >= 200 && r.height >= 60 && r.left >= 0 && r.top >= 0) {
+        return 'reCAPTCHA checkbox widget';
+      }
+    }
+  }
+
+  // 2. Visible hCaptcha or Cloudflare Turnstile interactive challenge
+  for (const fr of document.querySelectorAll("iframe[src*='hcaptcha.com/captcha'], iframe[src*='challenges.cloudflare.com']")) {
+    if (isActuallyVisible(fr)) {
+      return 'hCaptcha / Cloudflare Turnstile challenge';
+    }
+  }
+  const cfChallenge = document.querySelector('#challenge-running, #cf-turnstile-response');
+  if (cfChallenge && document.title.toLowerCase().includes('just a moment')) {
+    return 'Cloudflare browser challenge';
+  }
+  return '';
+}
+"""
+
+ACCOUNT_WALL_CHECK_JS = """
+() => {
+  const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  // If an actual job application form is present on the page, do NOT treat header/footer "Sign in" links as a wall
+  const hasFileInput = document.querySelectorAll("input[type='file']").length > 0;
+  const appInputs = Array.from(
+    document.querySelectorAll("input:not([type='hidden']):not([type='password']):not([type='search']):not([type='submit']), textarea, select")
+  ).filter((el) => !el.closest('header, nav, footer') && isVisible(el));
+  if (hasFileInput || appInputs.length >= 3) {
+    return { has_app_form: true, has_password_or_otp: false };
+  }
+
+  const pwdOrOtp = Array.from(
+    document.querySelectorAll("input[type='password'], input[autocomplete='one-time-code'], input[name*='otp' i]")
+  ).filter(isVisible);
+  return { has_app_form: false, has_password_or_otp: pwdOrOtp.length > 0 };
+}
+"""
 
 ACCOUNT_WALL_MARKERS = (
     "create an account",
@@ -119,6 +181,18 @@ CONFIRMATION_MARKERS = (
     "aplicația a fost trimis",
     "aplicatia a fost trimis",
     "vă mulțumim pentru candidatur",
+    "vielen dank für ihre bewerbung",
+    "merci pour votre candidature",
+)
+
+CONFIRMATION_URL_MARKERS = (
+    "/thank-you",
+    "/thank_you",
+    "/thankyou",
+    "/confirmation",
+    "/application-submitted",
+    "/applied",
+    "submitted=true",
 )
 
 EXTRACT_SNAPSHOT_JS = """
@@ -348,24 +422,43 @@ NEXT_BTN_RE = re.compile(
 
 
 async def detect_human_blocker(page: Page) -> str:
-    """Detect CAPTCHAs or mandatory account/OTP walls without ever attempting to bypass them."""
+    """Detect visible interactive CAPTCHAs or mandatory login/OTP walls without false positives on passive v3 badges."""
     for frame in page.frames:
-        for sel in CAPTCHA_SELECTORS:
-            try:
-                if await frame.locator(sel).count() > 0:
-                    return f"Anti-bot / CAPTCHA gate detected ({sel}). Human action required."
-            except Exception:
-                continue
+        try:
+            captcha_hit: str = await frame.evaluate(INTERACTIVE_CAPTCHA_JS)
+            if captcha_hit:
+                return f"Anti-bot / CAPTCHA gate detected ({captcha_hit}). Human action required."
+        except Exception:
+            continue
+
+    url_l = page.url.lower()
+    if "myworkdayjobs.com/en-us/login" in url_l or "/uas/login" in url_l:
+        return f"Account login gate detected ({page.url})."
+
+    try:
+        wall_probe: dict[str, Any] = await page.evaluate(ACCOUNT_WALL_CHECK_JS)
+    except Exception:
+        wall_probe = {"has_app_form": False, "has_password_or_otp": False}
+
+    # If an open job application form is already visible on the page, ignore header/footer login links
+    if wall_probe.get("has_app_form"):
+        return ""
 
     body_text: str = await page.evaluate(READ_ALL_VISIBLE_TEXT_JS)
-    url_l = page.url.lower()
-    for marker in ACCOUNT_WALL_MARKERS:
-        if marker in body_text or marker in url_l:
-            return f"Account login / email verification gate detected ('{marker}')."
+    if wall_probe.get("has_password_or_otp"):
+        for marker in ACCOUNT_WALL_MARKERS:
+            if marker in body_text or marker in url_l:
+                return f"Account login / email verification gate detected ('{marker}')."
+    for strict_marker in ("verify your email", "enter verification code", "sign in to apply"):
+        if strict_marker in body_text:
+            return f"Account login / email verification gate detected ('{strict_marker}')."
     return ""
 
 
 async def is_submission_confirmed(page: Page) -> bool:
+    url_l = page.url.lower()
+    if any(m in url_l for m in CONFIRMATION_URL_MARKERS):
+        return True
     for frame in page.frames:
         try:
             body_text: str = await frame.evaluate(READ_ALL_VISIBLE_TEXT_JS)
@@ -390,6 +483,7 @@ class AdaptiveDOMFormAgent:
         vision_fallback_enabled: bool = True,
         max_vision_calls: int = 3,
         repo: Repository | None = None,
+        laya_decider: Any | None = None,
     ) -> None:
         self.llm = llm
         self.candidate_kb = candidate_kb
@@ -399,6 +493,11 @@ class AdaptiveDOMFormAgent:
         self.vision_fallback_enabled = vision_fallback_enabled
         self.max_vision_calls = max_vision_calls
         self.repo = repo
+        self.field_resolver = LocalFieldResolver(
+            candidate_kb=candidate_kb,
+            repo=repo,
+            laya_decider=laya_decider,
+        )
 
     def _can_use_vision(self, vision_calls_used: int) -> bool:
         return (
@@ -817,99 +916,55 @@ class AdaptiveDOMFormAgent:
 
         return None, None, is_final
 
+    def _pick_deterministic_button(
+        self, buttons: list[ButtonDescriptor]
+    ) -> tuple[ButtonDescriptor | None, bool]:
+        for b in buttons:
+            combined = f"{b.text} {b.aria_label}"
+            if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
+                return b, True
+        for b in buttons:
+            combined = f"{b.text} {b.aria_label}"
+            if NEXT_BTN_RE.search(combined):
+                return b, False
+        return None, False
+
     def _try_deterministic_plan(
         self,
         fields: list[FormFieldDescriptor],
         buttons: list[ButtonDescriptor],
         validation_errors: list[str],
+        cv_text: str = "",
     ) -> FormFillPlan | None:
-        """Zero-LLM fast-path for prefilled Contact Info, CV upload, and Review steps."""
-        if validation_errors or not buttons:
+        """Zero-LLM fast-path when LocalFieldResolver resolves every field and a Next/Submit button exists."""
+        if not buttons:
             return None
-
-        target_btn: ButtonDescriptor | None = None
-        is_final = False
-        for b in buttons:
-            combined = f"{b.text} {b.aria_label}"
-            if SUBMIT_BTN_RE.search(combined) and not NEXT_BTN_RE.search(b.text):
-                target_btn = b
-                is_final = True
-                break
-        if target_btn is None:
-            for b in buttons:
-                combined = f"{b.text} {b.aria_label}"
-                if NEXT_BTN_RE.search(combined):
-                    target_btn = b
-                    is_final = False
-                    break
+        target_btn, is_final = self._pick_deterministic_button(buttons)
         if target_btn is None:
             return None
 
-        placeholder_select = re.compile(r"^(select|choose|selecta[tț]i|alege[tț]i|--)", re.I)
-        p = self.candidate_kb.personal
-        actions: list[FieldAction] = []
+        step_res = self.field_resolver.resolve_step(
+            fields=fields,
+            validation_errors=validation_errors,
+            cv_text=cv_text,
+        )
+        if step_res.unresolved_ids or validation_errors:
+            return None
 
-        for f in fields:
-            lbl_l = f"{f.label} {f.name} {f.placeholder}".lower()
-
-            if f.input_type == "file":
-                if any(k in lbl_l for k in ("cover", "scrisoare", "motiva")):
-                    if f.required:
-                        return None
-                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                else:
-                    actions.append(FieldAction(field_id=f.field_id, action="upload_cv"))
-                continue
-
-            if f.input_type in {"radio", "checkbox"}:
-                if f.checked:
-                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                    continue
-                if not f.required:
-                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                    continue
-                return None
-
-            if f.tag == "select":
-                if f.current_value and not placeholder_select.match(f.current_value.strip()):
-                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                    continue
-                if not f.required:
-                    actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                    continue
-                return None
-
-            # Text / email / tel / number / textarea
-            if f.current_value.strip():
-                actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                continue
-            if not f.required:
-                actions.append(FieldAction(field_id=f.field_id, action="skip"))
-                continue
-
-            # Deterministic personal / standard KB match for empty required inputs
-            val: str | None = None
-            if "email" in lbl_l or f.input_type == "email":
-                val = p.email
-            elif any(k in lbl_l for k in ("phone", "telefon", "mobil")) or f.input_type == "tel":
-                val = p.phone
-            elif any(k in lbl_l for k in ("first name", "prenume")):
-                val = p.first_name
-            elif any(k in lbl_l for k in ("last name", "nume de familie")):
-                val = p.last_name
-            elif any(k in lbl_l for k in ("city", "oraș", "oras")):
-                val = p.city
-            elif "linkedin" in lbl_l:
-                val = p.linkedin_url
-            elif "github" in lbl_l:
-                val = p.github_url
-            else:
-                val = self.candidate_kb.lookup_standard_answer(f.label)
-
-            if not val:
-                return None
-            actions.append(FieldAction(field_id=f.field_id, action="fill", value=val))
-
+        actions = [
+            FieldAction(field_id=r.field_id, action=r.action, value=r.value)  # type: ignore[arg-type]
+            for r in step_res.resolved
+        ]
+        if self.repo is not None:
+            try:
+                self.repo.record_llm_usage(
+                    component="form_agent",
+                    provider="local_rule",
+                    model="field_resolver",
+                    saved_locally=True,
+                )
+            except Exception:
+                pass
         return FormFillPlan(
             actions=actions,
             next_button_id=target_btn.button_id,
@@ -927,23 +982,87 @@ class AdaptiveDOMFormAgent:
         validation_errors: list[str],
         cv_summary_text: str,
     ) -> FormFillPlan:
-        fast = self._try_deterministic_plan(fields, buttons, validation_errors)
-        if fast is not None:
-            return fast
+        step_res = self.field_resolver.resolve_step(
+            fields=fields,
+            validation_errors=validation_errors,
+            cv_text=cv_summary_text,
+        )
+        target_btn, is_final = self._pick_deterministic_button(buttons)
 
+        # Full local fast-path: 0 LLM calls!
+        if not step_res.unresolved_ids and target_btn is not None and not validation_errors:
+            if self.repo is not None:
+                try:
+                    self.repo.record_llm_usage(
+                        component="form_agent",
+                        provider="local_rule",
+                        model="field_resolver",
+                        saved_locally=True,
+                    )
+                except Exception:
+                    pass
+            return FormFillPlan(
+                actions=[
+                    FieldAction(field_id=r.field_id, action=r.action, value=r.value)  # type: ignore[arg-type]
+                    for r in step_res.resolved
+                ],
+                next_button_id=target_btn.button_id,
+                next_button_text=target_btn.text or target_btn.aria_label,
+                is_final_submit=is_final,
+            )
+
+        # Partial local resolution: send ONLY unresolved fields (or error fields) in a compact prompt
+        unresolved_set = set(step_res.unresolved_ids)
+        fields_for_llm = (
+            fields
+            if validation_errors
+            else [f for f in fields if f.field_id in unresolved_set]
+        )
+        # If only button was missing and all fields were resolved, pass empty field list
         payload = {
             "company": company,
             "role_title": role_title,
             "candidate_kb": self.candidate_kb.model_dump(),
-            "cv_excerpt": cv_summary_text[:3000],
+            "cv_excerpt": cv_summary_text[:1800],
             "validation_errors": validation_errors,
-            "fields": [f.model_dump() for f in fields],
-            "buttons": [b.model_dump() for b in buttons],
+            "fields": [f.model_dump() for f in fields_for_llm],
+            "buttons": [] if target_btn is not None else [b.model_dump() for b in buttons],
         }
         plan = self.llm.generate_json(
             system_instruction=FORM_AGENT_SYSTEM_PROMPT,
-            prompt="Generate a FormFillPlan JSON for this step:\n" + json.dumps(payload, indent=2),
+            prompt="Generate a FormFillPlan JSON for ONLY these unresolved fields:\n"
+            + json.dumps(payload, ensure_ascii=False),
             response_schema=FormFillPlan,
         )
         assert isinstance(plan, FormFillPlan)
+
+        # Teach reusable LLM answers back into QAMemory for future 0-LLM hits
+        field_by_id = {f.field_id: f for f in fields}
+        for act in plan.actions:
+            if act.action in {"fill", "select"} and act.value.strip():
+                fdesc = field_by_id.get(act.field_id)
+                if fdesc and fdesc.label:
+                    kind = "select" if fdesc.tag == "select" else (fdesc.input_type or "text")
+                    self.field_resolver.learn_answer(
+                        label=fdesc.label,
+                        input_kind=kind,
+                        answer=act.value.strip(),
+                        source="llm",
+                    )
+
+        # Merge locally-resolved actions with LLM actions (LLM wins on any overlap)
+        if not validation_errors:
+            llm_ids = {a.field_id for a in plan.actions}
+            merged_actions = [
+                FieldAction(field_id=r.field_id, action=r.action, value=r.value)  # type: ignore[arg-type]
+                for r in step_res.resolved
+                if r.field_id not in llm_ids
+            ] + list(plan.actions)
+            plan.actions = merged_actions
+
+        if target_btn is not None and not plan.next_button_id:
+            plan.next_button_id = target_btn.button_id
+            plan.next_button_text = target_btn.text or target_btn.aria_label
+            plan.is_final_submit = is_final
+
         return plan

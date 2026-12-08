@@ -30,7 +30,7 @@ profiles:
     enabled: true
 
   - name: "software developer"
-    keywords: "software developer engineeer"
+    keywords: "software developer engineer"
     location: "Romania"
     remote_only: false
     easy_apply_only: false

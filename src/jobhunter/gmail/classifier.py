@@ -69,6 +69,38 @@ LINKEDIN_RECEIPT_RE = re.compile(
     re.I,
 )
 
+JOB_SIGNAL_RE = re.compile(
+    r"\b(application|applied|interview|recruiter|hiring|candidate|position|role|assessment|"
+    r"hackerrank|codility|take[- ]home|offer|candidatur[aă]|interviu|recrutare)\b",
+    re.I,
+)
+
+HIGH_PRIORITY_CUE_RE = re.compile(
+    r"\b(interview|schedule\s+a\s+(call|chat|time)|calendly|goodtime|ashbyhq\.com/schedule|"
+    r"hackerrank|codility|codesignal|coderpad|testgorilla|karat|technical\s+(test|assessment|challenge)|"
+    r"take[- ]home|coding\s+(test|challenge)|job\s+offer|offer\s+letter|verbal\s+offer|"
+    r"next\s+steps|availability\s+for\s+a\s+call|interviu|test\s+tehnic|ofert[aă])\b",
+    re.I,
+)
+
+AUTO_RECEIPT_RE = re.compile(
+    r"(thank\s+you\s+for\s+(applying|your\s+application|your\s+interest)|"
+    r"we\s+(have\s+)?received\s+your\s+application|"
+    r"application\s+(has\s+been\s+)?(received|submitted)|"
+    r"confirm(ation)?\s+of\s+your\s+application|"
+    r"v[aă]\s+mul[tț]umim\s+pentru\s+candidatur|candidatura\s+.*a\s+fost\s+primit)",
+    re.I,
+)
+
+REJECTION_RE = re.compile(
+    r"(decided\s+not\s+to\s+move\s+forward|not\s+moving\s+forward|"
+    r"will\s+not\s+be\s+proceeding|not\s+selected\s+to\s+move\s+forward|"
+    r"other\s+candidates\s+whose\s+(qualifications|experience|skills)|"
+    r"pursuing\s+other\s+candidates|position\s+has\s+been\s+filled|"
+    r"regret\s+to\s+inform\s+you|nu\s+vom\s+continua\s+cu\s+candidatura)",
+    re.I,
+)
+
 
 class EmailClassification(BaseModel):
     category: EmailCategory
@@ -95,7 +127,7 @@ Extract company_guess, role_guess, deadline (if mentioned), and a concise 1-sent
 
 
 class EmailClassifier:
-    """3-stage email classifier: regex fast-path -> Laya System-1 CPU triage -> Gemini System-2."""
+    """4-stage email classifier: Stage-0 headers/regex -> Laya System-1 CPU -> Gemini System-2."""
 
     def __init__(
         self,
@@ -109,9 +141,18 @@ class EmailClassifier:
         self.laya_decider = laya_decider
         self.laya_auto_confidence = laya_auto_confidence
 
-    def classify(self, *, sender: str, subject: str, body_text: str) -> EmailClassification:
+    def classify(
+        self,
+        *,
+        sender: str,
+        subject: str,
+        body_text: str,
+        headers: dict[str, str] | None = None,
+    ) -> EmailClassification:
         sender_l = sender.lower()
         subject_clean = subject.strip()
+        hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+        snippet = f"{subject_clean}\n{body_text[:2000]}"
 
         # Fast-path 1: LinkedIn automated application confirmation receipt (zero compute)
         if "linkedin.com" in sender_l:
@@ -135,6 +176,36 @@ class EmailClassifier:
                 )
 
         is_ats_sender = any(d in sender_l for d in KNOWN_ATS_DOMAINS)
+        is_noreply = any(tok in sender_l for tok in ("noreply", "no-reply", "donotreply", "do-not-reply"))
+        has_high_priority_cue = bool(HIGH_PRIORITY_CUE_RE.search(snippet))
+
+        # Fast-path 1b: Bulk/newsletter drop when no ATS domain & no job-application signal
+        is_bulk = bool(hdrs.get("list-unsubscribe")) or hdrs.get("precedence", "").lower() in {
+            "bulk",
+            "list",
+            "junk",
+        }
+        if is_bulk and not is_ats_sender and not JOB_SIGNAL_RE.search(snippet):
+            return EmailClassification(
+                category=EmailCategory.IRRELEVANT,
+                summary="Bulk/newsletter email (filtered locally).",
+                should_alert=False,
+            )
+
+        # Fast-path 1c: Unambiguous rejection / ATS auto-receipt (never fires if interview/assessment/offer cues exist)
+        if not has_high_priority_cue:
+            if REJECTION_RE.search(snippet):
+                return EmailClassification(
+                    category=EmailCategory.REJECTED,
+                    summary=f"[Local rule] {subject_clean[:120]}",
+                    should_alert=self.alert_on_rejection,
+                )
+            if (is_ats_sender or is_noreply) and AUTO_RECEIPT_RE.search(snippet):
+                return EmailClassification(
+                    category=EmailCategory.AUTO_RECEIPT,
+                    summary=f"[Local rule] {subject_clean[:120]}",
+                    should_alert=False,
+                )
 
         # Fast-path 2: Laya System-1 local CPU triage ($0 API cost for Irrelevant / Auto-Receipt / Rejected)
         if self.laya_decider is not None and hasattr(self.laya_decider, "classify_email"):
