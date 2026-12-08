@@ -169,25 +169,40 @@ def sync_cv() -> None:
     )
 
 
+def _build_llm_router(
+    settings: Settings, repo: Repository, *, default_component: str
+) -> LLMRouter:
+    provider = (settings.llm_provider or "ollama").strip().lower()
+    gemini_client: GeminiClient | None = None
+    if provider in {"gemini", "hybrid"} and settings.gemini_api_key:
+        gemini_client = GeminiClient(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            thinking_level=settings.gemini_thinking_level,
+        )
+    elif provider == "gemini":
+        raise ValueError("LLM_PROVIDER=gemini requires GEMINI_API_KEY in .env.")
+
+    return LLMRouter(
+        gemini=gemini_client,
+        provider=provider,
+        local_base_url=settings.local_llm_base_url,
+        local_model=settings.local_llm_model,
+        local_api_key=settings.local_llm_api_key,
+        local_timeout_sec=settings.local_llm_timeout_sec,
+        local_think=settings.local_llm_think,
+        repo=repo,
+        default_component=default_component,
+    )
+
+
 def _poll_gmail_once(settings: Settings) -> int:
     settings.ensure_dirs()
     repo = Repository(settings.database_url)
     dashboard_state.set_phase("Polling Gmail", "Checking Gmail inbox for recruiter & ATS responses...")
     try:
         _, _, gmail, tracker = _build_google_clients(settings, repo)
-        gemini_client = GeminiClient(
-            api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
-            thinking_level=settings.gemini_thinking_level,
-        )
-        llm = LLMRouter(
-            gemini=gemini_client,
-            local_base_url=settings.local_llm_base_url,
-            local_model=settings.local_llm_model,
-            local_api_key=settings.local_llm_api_key,
-            repo=repo,
-            default_component="gmail",
-        )
+        llm = _build_llm_router(settings, repo, default_component="gmail")
         laya_decider = _get_laya_decider(settings) if settings.laya_gmail_enabled else None
         classifier = EmailClassifier(
             llm=llm,
@@ -302,18 +317,12 @@ async def _run_apply_cycle(
         master_cv = fetcher.sync_master_cv(settings.google_master_cv_file_id)
         parsed_cv = parse_docx_cv(master_cv.local_path)
 
-        gemini_client = GeminiClient(
-            api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
-            thinking_level=settings.gemini_thinking_level,
-        )
-        llm = LLMRouter(
-            gemini=gemini_client,
-            local_base_url=settings.local_llm_base_url,
-            local_model=settings.local_llm_model,
-            local_api_key=settings.local_llm_api_key,
-            repo=repo,
-            default_component="apply_cycle",
+        llm = _build_llm_router(settings, repo, default_component="apply_cycle")
+        logging.info(
+            "Active LLM provider=%s (model=%s, url=%s)",
+            settings.llm_provider,
+            settings.local_llm_model if settings.llm_provider != "gemini" else settings.gemini_model,
+            settings.local_llm_base_url if settings.llm_provider != "gemini" else "gemini-api",
         )
         tailor_svc = CVTailorService(
             llm=llm,
@@ -1341,6 +1350,31 @@ def llm_stats(
         f"  Cloud LLM calls:  [yellow]{summary['cloud_calls']}[/yellow]\n"
         f"  Breakdown:        {summary['by_provider']}"
     )
+
+
+@app.command("test-ollama")
+def test_ollama() -> None:
+    """Verify connectivity and structured JSON output from the configured local Ollama model."""
+    from pydantic import BaseModel
+
+    class _Ping(BaseModel):
+        status: str
+        model_ready: bool
+
+    _configure_logging()
+    settings = Settings()
+    settings.ensure_dirs()
+    repo = Repository(settings.database_url)
+    llm = _build_llm_router(settings, repo, default_component="ping")
+    console.print(
+        f"[cyan]Testing Ollama[/cyan] -> {settings.local_llm_base_url} (model={settings.local_llm_model}, think={settings.local_llm_think})..."
+    )
+    res = llm.generate_json(
+        system_instruction="Return status='ok' and model_ready=true as JSON.",
+        prompt="Ping check.",
+        response_schema=_Ping,
+    )
+    console.print(f"[green]Ollama OK![/green] Response: {res.model_dump()}")
 
 
 @app.command("run-daemon")

@@ -156,10 +156,13 @@ class Settings(BaseSettings):
     laya_escalate_to_gemini: bool = True
     laya_escalation_margin: int = 5
 
-    # Optional Local OpenAI-Compatible LLM (e.g. Ollama: http://host.docker.internal:11434/v1)
-    local_llm_base_url: str = ""
-    local_llm_model: str = "qwen2.5:3b"
+    # Local Ollama LLM (default) — set LLM_PROVIDER=gemini or hybrid to use Gemini API
+    llm_provider: str = "ollama"  # ollama | hybrid | gemini
+    local_llm_base_url: str = "http://host.docker.internal:11434"
+    local_llm_model: str = "qwen3.5:35b"
     local_llm_api_key: str = "ollama"
+    local_llm_timeout_sec: float = 120.0
+    local_llm_think: bool = False
 
     def effective_years_experience(self, kb: CandidateKB) -> float:
         """Return .env DEVELOPER_YEARS_EXPERIENCE when configured, else candidate_kb value."""
