@@ -48,7 +48,7 @@ def _parse_schema(raw_text: str, response_schema: type[T]) -> T:
 
 
 class LLMRouter:
-    """Routes structured JSON & multimodal calls to local Ollama (qwen3.5:35b) and/or Gemini.
+    """Routes structured JSON & multimodal calls to local Ollama (qwen3:8b) and/or Gemini.
 
     Modes (`provider`):
     - `"ollama"` (default): 100% local Ollama via native `/api/chat` (strict JSON schema + vision).
@@ -63,7 +63,7 @@ class LLMRouter:
         gemini: GeminiClient | None = None,
         provider: str = "ollama",
         local_base_url: str = "http://host.docker.internal:11434",
-        local_model: str = "qwen3.5:35b",
+        local_model: str = "qwen3:8b",
         local_api_key: str = "ollama",
         local_timeout_sec: float = 120.0,
         local_think: bool = False,
@@ -73,7 +73,7 @@ class LLMRouter:
         self.gemini = gemini
         self.provider = (provider or "ollama").strip().lower()
         self.local_base_url = (local_base_url or "http://host.docker.internal:11434").strip().rstrip("/")
-        self.local_model = (local_model or "qwen3.5:35b").strip()
+        self.local_model = (local_model or "qwen3:8b").strip()
         self.local_api_key = local_api_key or "ollama"
         self.local_timeout_sec = float(local_timeout_sec)
         self.local_think = bool(local_think)

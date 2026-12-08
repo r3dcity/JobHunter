@@ -159,7 +159,7 @@ class Settings(BaseSettings):
     # Local Ollama LLM (default) — set LLM_PROVIDER=gemini or hybrid to use Gemini API
     llm_provider: str = "ollama"  # ollama | hybrid | gemini
     local_llm_base_url: str = "http://host.docker.internal:11434"
-    local_llm_model: str = "qwen3.5:35b"
+    local_llm_model: str = "qwen3:8b"
     local_llm_api_key: str = "ollama"
     local_llm_timeout_sec: float = 120.0
     local_llm_think: bool = False
