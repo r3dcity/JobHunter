@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
@@ -81,10 +82,17 @@ class LLMRouter:
 
     @property
     def _ollama_root_url(self) -> str:
-        """Return Ollama server root (strips trailing `/v1` if user configured OpenAI-style URL)."""
+        """Return Ollama server root (strips `/v1` and rewrites localhost -> host.docker.internal inside Docker)."""
         url = self.local_base_url.rstrip("/")
         if url.endswith("/v1"):
             url = url[:-3].rstrip("/")
+        if Path("/.dockerenv").exists():
+            url = re.sub(
+                r"^(https?://)(127\.0\.0\.1|localhost)(?=[:/]|$)",
+                r"\1host.docker.internal",
+                url,
+                flags=re.IGNORECASE,
+            )
         return url
 
     def _log_usage(
